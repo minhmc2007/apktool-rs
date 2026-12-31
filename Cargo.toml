@@ -1,0 +1,15 @@
+[package]
+name = "apktool-rs"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "apktool"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+png = "0.17"
+
+[profile.release]
+debug = false

@@ -1,0 +1,768 @@
+// Resource table model, ported from brut.androlib.res.table.*.
+use crate::res::stringpool::Text;
+use crate::res::values::{AttrKind, ResValue, Symbol};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub fn res_id_of(pkg: u8, type_id: u8, entry: u32) -> u32 {
+    ((pkg as u32) << 24) | ((type_id as u32) << 16) | (entry & 0xFFFF)
+}
+
+pub fn pkg_of(id: u32) -> u8 {
+    ((id >> 24) & 0xFF) as u8
+}
+
+pub fn type_of(id: u32) -> u8 {
+    ((id >> 16) & 0xFF) as u8
+}
+
+pub fn entry_of(id: u32) -> u32 {
+    id & 0xFFFF
+}
+
+pub const SYS_PACKAGE_ID: u8 = 0x01;
+pub const APP_PACKAGE_ID: u8 = 0x7F;
+
+// ---------------------------------------------------------------------------
+// ResConfig
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ResConfig {
+    pub mcc: u32,
+    pub mnc: u32,
+    pub language: String,
+    pub region: String,
+    pub orientation: u32,
+    pub touchscreen: u32,
+    pub density: u32,
+    pub keyboard: u32,
+    pub navigation: u32,
+    pub input_flags: u32,
+    pub grammatical_inflection: u32,
+    pub screen_width: u32,
+    pub screen_height: u32,
+    pub sdk_version: u32,
+    pub minor_version: u32,
+    pub screen_layout: u32,
+    pub ui_mode: u32,
+    pub smallest_screen_width_dp: u32,
+    pub screen_width_dp: u32,
+    pub screen_height_dp: u32,
+    pub locale_script: String,
+    pub locale_variant: String,
+    pub screen_layout2: u32,
+    pub color_mode: u32,
+    pub unknown: Option<Vec<u8>>,
+    pub qualifiers: String,
+    pub is_invalid: bool,
+}
+
+impl ResConfig {
+    pub fn default_config() -> ResConfig {
+        ResConfig {
+            mcc: 0,
+            mnc: 0,
+            language: String::new(),
+            region: String::new(),
+            orientation: 0,
+            touchscreen: 0,
+            density: 0,
+            keyboard: 0,
+            navigation: 0,
+            input_flags: 0,
+            grammatical_inflection: 0,
+            screen_width: 0,
+            screen_height: 0,
+            sdk_version: 0,
+            minor_version: 0,
+            screen_layout: 0,
+            ui_mode: 0,
+            smallest_screen_width_dp: 0,
+            screen_width_dp: 0,
+            screen_height_dp: 0,
+            locale_script: String::new(),
+            locale_variant: String::new(),
+            screen_layout2: 0,
+            color_mode: 0,
+            unknown: None,
+            qualifiers: String::new(),
+            is_invalid: false,
+        }
+    }
+
+    pub fn compute_qualifiers(&self) -> (String, bool) {
+        let mut sb = String::new();
+        let mut invalid = false;
+        if self.mcc != 0 {
+            sb.push_str(&format!("-mcc{:03}", self.mcc));
+        }
+        if self.mnc != 0 {
+            let v = if self.mnc == 0xFFFF { 0 } else { self.mnc };
+            sb.push_str(&format!("-mnc{:02}", v));
+        }
+        if !self.language.is_empty() {
+            if self.locale_script.is_empty()
+                && (self.region.is_empty() || self.region.chars().count() == 2)
+                && self.locale_variant.is_empty()
+            {
+                sb.push('-');
+                sb.push_str(&self.language);
+                if !self.region.is_empty() {
+                    sb.push_str("-r");
+                    sb.push_str(&self.region);
+                }
+            } else {
+                sb.push_str("-b+");
+                sb.push_str(&self.language);
+                if !self.locale_script.is_empty() {
+                    sb.push('+');
+                    sb.push_str(&self.locale_script);
+                }
+                if !self.region.is_empty() {
+                    sb.push('+');
+                    sb.push_str(&self.region);
+                }
+                if !self.locale_variant.is_empty() {
+                    sb.push('+');
+                    sb.push_str(&self.locale_variant);
+                }
+            }
+        }
+        match self.grammatical_inflection & 0x03 {
+            0 => {}
+            1 => sb.push_str("-neuter"),
+            2 => sb.push_str("-feminine"),
+            3 => sb.push_str("-masculine"),
+            _ => {
+                sb.push_str(&format!("-grammaticalGender={}", self.grammatical_inflection & 0x03));
+                invalid = true;
+            }
+        }
+        match self.screen_layout & 0xC0 {
+            0x00 => {}
+            0x40 => sb.push_str("-ldltr"),
+            0x80 => sb.push_str("-ldrtl"),
+            _ => {
+                sb.push_str(&format!("-layoutDir={}", self.screen_layout & 0xC0));
+                invalid = true;
+            }
+        }
+        if self.smallest_screen_width_dp != 0 {
+            sb.push_str(&format!("-sw{}dp", self.smallest_screen_width_dp));
+        }
+        if self.screen_width_dp != 0 {
+            sb.push_str(&format!("-w{}dp", self.screen_width_dp));
+        }
+        if self.screen_height_dp != 0 {
+            sb.push_str(&format!("-h{}dp", self.screen_height_dp));
+        }
+        match self.screen_layout & 0x0F {
+            0 => {}
+            1 => sb.push_str("-small"),
+            2 => sb.push_str("-normal"),
+            3 => sb.push_str("-large"),
+            4 => sb.push_str("-xlarge"),
+            _ => {
+                sb.push_str(&format!("-screenSize={}", self.screen_layout & 0x0F));
+                invalid = true;
+            }
+        }
+        match self.screen_layout & 0x30 {
+            0x00 => {}
+            0x10 => sb.push_str("-notlong"),
+            0x20 => sb.push_str("-long"),
+            _ => {
+                sb.push_str(&format!("-screenLong={}", self.screen_layout & 0x30));
+                invalid = true;
+            }
+        }
+        match self.screen_layout2 & 0x03 {
+            0 => {}
+            1 => sb.push_str("-notround"),
+            2 => sb.push_str("-round"),
+            _ => {
+                sb.push_str(&format!("-screenRound={}", self.screen_layout2 & 0x03));
+                invalid = true;
+            }
+        }
+        match self.color_mode & 0x03 {
+            0 => {}
+            1 => sb.push_str("-nowidecg"),
+            2 => sb.push_str("-widecg"),
+            _ => {
+                sb.push_str(&format!("-colorModeWideCG={}", self.color_mode & 0x03));
+                invalid = true;
+            }
+        }
+        match self.color_mode & 0x0C {
+            0x00 => {}
+            0x04 => sb.push_str("-lowdr"),
+            0x08 => sb.push_str("-highdr"),
+            _ => {
+                sb.push_str(&format!("-colorModeHdr={}", self.color_mode & 0x0C));
+                invalid = true;
+            }
+        }
+        match self.orientation {
+            0 => {}
+            1 => sb.push_str("-port"),
+            2 => sb.push_str("-land"),
+            3 => sb.push_str("-square"),
+            _ => {
+                sb.push_str(&format!("-orientation={}", self.orientation));
+                invalid = true;
+            }
+        }
+        match self.ui_mode & 0x0F {
+            0 | 1 => {}
+            2 => sb.push_str("-desk"),
+            3 => sb.push_str("-car"),
+            4 => sb.push_str("-television"),
+            5 => sb.push_str("-appliance"),
+            6 => sb.push_str("-watch"),
+            7 => sb.push_str("-vrheadset"),
+            0x0B => sb.push_str("-godzillaui"),
+            0x0C => sb.push_str("-smallui"),
+            0x0D => sb.push_str("-mediumui"),
+            0x0E => sb.push_str("-largeui"),
+            0x0F => sb.push_str("-hugeui"),
+            _ => {
+                sb.push_str(&format!("-uiModeType={}", self.ui_mode & 0x0F));
+                invalid = true;
+            }
+        }
+        match self.ui_mode & 0x30 {
+            0x00 => {}
+            0x10 => sb.push_str("-notnight"),
+            0x20 => sb.push_str("-night"),
+            _ => {
+                sb.push_str(&format!("-uiModeNight={}", self.ui_mode & 0x30));
+                invalid = true;
+            }
+        }
+        match self.density {
+            0 => {}
+            120 => sb.push_str("-ldpi"),
+            160 => sb.push_str("-mdpi"),
+            213 => sb.push_str("-tvdpi"),
+            240 => sb.push_str("-hdpi"),
+            320 => sb.push_str("-xhdpi"),
+            480 => sb.push_str("-xxhdpi"),
+            640 => sb.push_str("-xxxhdpi"),
+            0xFFFE => sb.push_str("-anydpi"),
+            0xFFFF => sb.push_str("-nodpi"),
+            v => sb.push_str(&format!("-{}dpi", v)),
+        }
+        match self.touchscreen {
+            0 => {}
+            1 => sb.push_str("-notouch"),
+            2 => sb.push_str("-stylus"),
+            3 => sb.push_str("-finger"),
+            _ => {
+                sb.push_str(&format!("-touchscreen={}", self.touchscreen));
+                invalid = true;
+            }
+        }
+        match self.input_flags & 0x03 {
+            0 => {}
+            1 => sb.push_str("-keysexposed"),
+            2 => sb.push_str("-keyshidden"),
+            3 => sb.push_str("-keyssoft"),
+            _ => {
+                sb.push_str(&format!("-keysHidden={}", self.input_flags & 0x03));
+                invalid = true;
+            }
+        }
+        match self.keyboard {
+            0 => {}
+            1 => sb.push_str("-nokeys"),
+            2 => sb.push_str("-qwerty"),
+            3 => sb.push_str("-12key"),
+            _ => {
+                sb.push_str(&format!("-keyboard={}", self.keyboard));
+                invalid = true;
+            }
+        }
+        match self.input_flags & 0x0C {
+            0x00 => {}
+            0x04 => sb.push_str("-navexposed"),
+            0x08 => sb.push_str("-navhidden"),
+            _ => {
+                sb.push_str(&format!("-navHidden={}", self.input_flags & 0x0C));
+                invalid = true;
+            }
+        }
+        match self.navigation {
+            0 => {}
+            1 => sb.push_str("-nonav"),
+            2 => sb.push_str("-dpad"),
+            3 => sb.push_str("-trackball"),
+            4 => sb.push_str("-wheel"),
+            _ => {
+                sb.push_str(&format!("-navigation={}", self.navigation));
+                invalid = true;
+            }
+        }
+        if self.screen_width != 0 && self.screen_height != 0 {
+            sb.push_str(&format!("-{}x{}", self.screen_width, self.screen_height));
+        }
+        if self.sdk_version != 0 {
+            sb.push_str(&format!("-v{}", self.sdk_version));
+        }
+        if let Some(unknown) = &self.unknown {
+            // Java Arrays.hashCode
+            let mut h: i32 = 1;
+            for b in unknown {
+                h = 31i32.wrapping_mul(h).wrapping_add(*b as i8 as i32);
+            }
+            sb.push_str(&format!("-unk{:08X}", h));
+            invalid = true;
+        }
+        (sb, invalid)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table model
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ResTypeSpec {
+    pub type_id: u8,
+    pub name: String,
+}
+
+impl ResTypeSpec {
+    pub fn is_bag_type(&self) -> bool {
+        matches!(self.name.as_str(), "array" | "attr" | "^attr-private" | "plurals" | "style")
+    }
+
+    pub fn is_value_type_name(&self) -> bool {
+        matches!(
+            self.name.as_str(),
+            "anim" | "animator" | "array" | "attr" | "^attr-private" | "bool" | "color" | "dimen" | "drawable"
+                | "font" | "fraction" | "id" | "integer" | "interpolator" | "layout" | "menu" | "mipmap"
+                | "navigation" | "plurals" | "raw" | "string" | "style" | "transition" | "xml"
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResEntrySpec {
+    pub res_id: u32,
+    pub type_id: u8,
+    pub id: u32,
+    pub name: String,
+}
+
+pub const DUMMY_PREFIX: &str = "APKTOOL_DUMMY_";
+pub const RENAMED_PREFIX: &str = "APKTOOL_RENAMED_";
+
+fn is_valid_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "anim" | "animator" | "array" | "attr" | "^attr-private" | "bool" | "color" | "dimen" | "drawable" | "font"
+            | "fraction" | "id" | "integer" | "interpolator" | "layout" | "menu" | "mipmap" | "navigation" | "plurals"
+            | "raw" | "string" | "style" | "transition" | "xml"
+    )
+}
+
+fn is_valid_entry_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let first = match chars.next() {
+        Some(c) => c,
+        None => return false,
+    };
+    if !(first.is_alphabetic() || first == '_' || first == '$') {
+        return false;
+    }
+    for ch in chars {
+        if !(ch.is_alphanumeric() || ch == '_' || ch == '$' || ch == '.' || ch == '-') {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone)]
+pub struct ResEntry {
+    pub res_id: u32,
+    pub type_id: u8,
+    pub id: u32,
+    pub qualifiers: String,
+    pub value: ResValue,
+}
+
+/// One package within a package group (base or sub-package).
+pub struct ResPackage {
+    pub group_index: usize,
+    pub index: usize,
+    pub type_specs: BTreeMap<u8, ResTypeSpec>,
+    /// (type_id, qualifiers) -> ()
+    pub types: HashMap<(u8, String), ()>,
+    pub entry_specs: HashMap<u32, ResEntrySpec>,
+    /// (res_id, qualifiers) -> entry
+    pub entries: HashMap<(u32, String), ResEntry>,
+    pub name_registry: HashSet<String>,
+    pub aliases: HashMap<u32, u32>,
+    pub overlayables: Vec<ResOverlayable>,
+    pub overlayable_names: HashMap<String, usize>,
+}
+
+impl ResPackage {
+    pub fn new(group_index: usize, index: usize) -> ResPackage {
+        ResPackage {
+            group_index,
+            index,
+            type_specs: BTreeMap::new(),
+            types: HashMap::new(),
+            entry_specs: HashMap::new(),
+            entries: HashMap::new(),
+            name_registry: HashSet::new(),
+            aliases: HashMap::new(),
+            overlayables: Vec::new(),
+            overlayable_names: HashMap::new(),
+        }
+    }
+
+    fn resolve_alias(&self, res_id: u32) -> u32 {
+        *self.aliases.get(&res_id).unwrap_or(&res_id)
+    }
+
+    pub fn add_type_spec(&mut self, type_id: u8, type_name: &str) -> Result<(), String> {
+        if self.type_specs.contains_key(&type_id) {
+            return Err(format!(
+                "Repeated type spec: typeId=0x{:02x}, typeName={}",
+                type_id, type_name
+            ));
+        }
+        let name = if is_valid_type_name(type_name) {
+            type_name.to_string()
+        } else {
+            format!("invalid{:02X}", type_id)
+        };
+        self.type_specs.insert(type_id, ResTypeSpec { type_id, name });
+        Ok(())
+    }
+
+    pub fn add_type(&mut self, type_id: u8, qualifiers: &str) {
+        self.types.entry((type_id, qualifiers.to_string())).or_insert(());
+    }
+
+    pub fn has_type_spec(&self, type_id: u8) -> bool {
+        self.type_specs.contains_key(&type_id)
+    }
+
+    /// Adds an entry spec; renames to the obfuscated-marker name on conflicts.
+    pub fn add_entry_spec(&mut self, group_id: u8, type_id: u8, entry_id: u32, name: &str) -> Result<(), String> {
+        let res_id = res_id_of(group_id, type_id, entry_id);
+        let res_id = self.resolve_alias(res_id);
+        if self.entry_specs.contains_key(&res_id) {
+            return Err(format!("Repeated entry spec: resId=0x{:08x}", res_id));
+        }
+        let type_name = match self.type_specs.get(&type_of(res_id)) {
+            Some(ts) => ts.name.clone(),
+            None => return Err(format!("Missing type spec: typeId=0x{:02x}", type_of(res_id))),
+        };
+        let mut name = name.to_string();
+        if self.name_registry.contains(&format!("{}/{}", type_name, name)) {
+            name = String::new();
+        }
+        let name = if is_valid_entry_name(&name) {
+            name
+        } else {
+            format!("{}0x{:08x}", RENAMED_PREFIX, res_id)
+        };
+        let spec = ResEntrySpec {
+            res_id,
+            type_id: type_of(res_id),
+            id: entry_of(res_id),
+            name,
+        };
+        self.name_registry.insert(format!("{}/{}", type_name, &spec.name));
+        self.entry_specs.insert(res_id, spec);
+        Ok(())
+    }
+
+    pub fn has_entry_spec(&self, type_id: u8, entry_id: u32, group_id: u8) -> bool {
+        let res_id = self.resolve_alias(res_id_of(group_id, type_id, entry_id));
+        self.entry_specs.contains_key(&res_id)
+    }
+
+    pub fn get_entry_spec(&self, group_id: u8, type_id: u8, entry_id: u32) -> Option<&ResEntrySpec> {
+        let res_id = self.resolve_alias(res_id_of(group_id, type_id, entry_id));
+        self.entry_specs.get(&res_id)
+    }
+
+    pub fn add_entry(
+        &mut self,
+        group_id: u8,
+        type_id: u8,
+        entry_id: u32,
+        qualifiers: &str,
+        value: ResValue,
+    ) -> Result<(), String> {
+        let res_id = self.resolve_alias(res_id_of(group_id, type_id, entry_id));
+        let key = (res_id, qualifiers.to_string());
+        if self.entries.contains_key(&key) {
+            return Err(format!("Repeated entry: resId=0x{:08x}, config={}", res_id, qualifiers));
+        }
+        if !self.entry_specs.contains_key(&res_id) {
+            return Err(format!("Missing entry spec: resId=0x{:08x}", res_id));
+        }
+        self.types.entry((type_of(res_id), qualifiers.to_string())).or_insert(());
+        self.entries.insert(
+            key,
+            ResEntry {
+                res_id,
+                type_id: type_of(res_id),
+                id: entry_of(res_id),
+                qualifiers: qualifiers.to_string(),
+                value,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn get_entry(&self, group_id: u8, type_id: u8, entry_id: u32, qualifiers: &str) -> Option<&ResEntry> {
+        let res_id = self.resolve_alias(res_id_of(group_id, type_id, entry_id));
+        self.entries.get(&(res_id, qualifiers.to_string()))
+    }
+
+    pub fn list_entries(&self) -> Vec<&ResEntry> {
+        self.entries.values().collect()
+    }
+
+    pub fn list_entry_specs(&self) -> Vec<&ResEntrySpec> {
+        self.entry_specs.values().collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResOverlayable {
+    pub name: String,
+    pub actor: String,
+    pub policies: Vec<(u32, Vec<u32>)>,
+}
+
+pub struct ResPackageGroup {
+    pub id: u8,
+    pub name: String,
+    pub packages: Vec<ResPackage>,
+}
+
+impl ResPackageGroup {
+    fn new(id: u8, name: String) -> ResPackageGroup {
+        ResPackageGroup {
+            id,
+            name,
+            packages: vec![ResPackage::new(0, 0)],
+        }
+    }
+
+    pub fn base(&self) -> &ResPackage {
+        &self.packages[0]
+    }
+
+    pub fn base_mut(&mut self) -> &mut ResPackage {
+        &mut self.packages[0]
+    }
+
+    pub fn get_entry_spec(&self, type_id: u8, entry_id: u32) -> Option<&ResEntrySpec> {
+        for pkg in &self.packages {
+            if let Some(spec) = pkg.get_entry_spec(self.id, type_id, entry_id) {
+                return Some(spec);
+            }
+        }
+        None
+    }
+
+    fn get_entry(&self, type_id: u8, entry_id: u32, qualifiers: &str) -> Option<&ResEntry> {
+        for pkg in &self.packages {
+            if let Some(entry) = pkg.get_entry(self.id, type_id, entry_id, qualifiers) {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    pub fn has_entry_spec(&self, type_id: u8, entry_id: u32) -> bool {
+        self.packages.iter().any(|p| p.has_entry_spec(type_id, entry_id, self.id))
+    }
+
+    pub fn list_entry_specs(&self) -> Vec<&ResEntrySpec> {
+        let mut out = Vec::new();
+        for pkg in &self.packages {
+            out.extend(pkg.list_entry_specs());
+        }
+        out
+    }
+
+    pub fn list_entries(&self) -> Vec<&ResEntry> {
+        let mut out = Vec::new();
+        for pkg in &self.packages {
+            out.extend(pkg.list_entries());
+        }
+        out
+    }
+}
+
+pub struct ResTable {
+    pub package_groups: Vec<ResPackageGroup>,
+    pub lib_package_ids: Vec<u8>,
+    pub frame_package_ids: Vec<u8>,
+    pub dynamic_ref_table: Vec<(u8, String)>,
+    next_package_id: u8,
+    pub main_group: Option<usize>,
+    pub has_sparse: bool,
+    pub has_compact: bool,
+}
+
+impl ResTable {
+    pub fn new() -> ResTable {
+        ResTable {
+            package_groups: Vec::new(),
+            lib_package_ids: Vec::new(),
+            frame_package_ids: Vec::new(),
+            dynamic_ref_table: Vec::new(),
+            next_package_id: SYS_PACKAGE_ID + 1,
+            main_group: None,
+            has_sparse: false,
+            has_compact: false,
+        }
+    }
+
+    pub fn add_package_group(&mut self, id: u8, name: String, main_loaded: bool) -> Result<usize, String> {
+        if self.package_groups.iter().any(|g| g.id == id) {
+            return Err(format!("Repeated package group: id=0x{:02x}, name={}", id, name));
+        }
+        let mut id = id;
+        if id == 0 && main_loaded {
+            let mut nid = self.dynamic_ref_table.iter().find(|(_, n)| *n == name).map(|(i, _)| *i);
+            if nid.is_none() {
+                loop {
+                    let candidate = self.next_package_id;
+                    self.next_package_id += 1;
+                    if !self.dynamic_ref_table.iter().any(|(i, _)| *i == candidate) {
+                        nid = Some(candidate);
+                        break;
+                    }
+                }
+            }
+            id = nid.unwrap();
+        }
+        self.package_groups.push(ResPackageGroup::new(id, name));
+        Ok(self.package_groups.len() - 1)
+    }
+
+    pub fn get_package_group_index(&self, id: u8) -> Option<usize> {
+        self.package_groups.iter().position(|g| g.id == id)
+    }
+
+    pub fn main_package_group(&self) -> Option<&ResPackageGroup> {
+        self.main_group.map(|i| &self.package_groups[i])
+    }
+
+    pub fn main_package(&self) -> Option<&ResPackage> {
+        self.main_package_group().map(|g| g.base())
+    }
+
+    pub fn main_package_mut(&mut self) -> Option<&mut ResPackage> {
+        let i = self.main_group?;
+        Some(self.package_groups[i].base_mut())
+    }
+
+    pub fn add_dynamic_ref_package(&mut self, id: u8, name: &str) {
+        if let Some((_, existing)) = self.dynamic_ref_table.iter().find(|(i, _)| *i == id) {
+            if existing != name {
+                return;
+            }
+            return;
+        }
+        if self.dynamic_ref_table.iter().any(|(_, n)| n == name) {
+            return;
+        }
+        self.dynamic_ref_table.push((id, name.to_string()));
+    }
+
+    /// ResTable.resolve: spec lookup by res id.
+    pub fn resolve_spec(&self, res_id: u32) -> Option<&ResEntrySpec> {
+        let g = self.get_package_group_index(pkg_of(res_id))?;
+        self.package_groups[g].get_entry_spec(type_of(res_id), entry_of(res_id))
+    }
+
+    /// ResTable.resolveEntry: default-config entry lookup by res id.
+    pub fn resolve_entry(&self, res_id: u32) -> Option<&ResEntry> {
+        let g = self.get_package_group_index(pkg_of(res_id))?;
+        self.package_groups[g].get_entry(type_of(res_id), entry_of(res_id), "")
+    }
+
+    pub fn resolve_package_group_index(&self, id: u8) -> Option<usize> {
+        self.get_package_group_index(id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Attribute metadata accessors (for value formatting)
+// ---------------------------------------------------------------------------
+
+/// A resolved attribute entry's data, cloned for formatting.
+pub enum AttrMeta {
+    /// The referenced entry's value is an attribute with symbols.
+    Attribute {
+        kind: AttrKind,
+        attr_type: u32,
+        min: i32,
+        max: i32,
+        l10n: u32,
+        symbols: Vec<Symbol>,
+    },
+    /// The referenced entry's value is a plain (non-attribute) value.
+    NotAttribute,
+}
+
+/// The default attribute: ResAttribute.DEFAULT.
+pub const ATTR_TYPE_ANY: u32 = 0x0000FFFF;
+
+impl ResTable {
+    pub fn attr_meta_for(&self, res_id: u32) -> Option<AttrMeta> {
+        let entry = self.resolve_entry(res_id)?;
+        match &entry.value {
+            ResValue::Bag(crate::res::values::BagValue::Attr(a)) => Some(AttrMeta::Attribute {
+                kind: a.kind.clone(),
+                attr_type: a.attr_type,
+                min: a.min,
+                max: a.max,
+                l10n: a.l10n,
+                symbols: a.symbols.clone(),
+            }),
+            _ => Some(AttrMeta::NotAttribute),
+        }
+    }
+
+    /// Mutable access to an attr bag's type bits (for addValueType).
+    pub fn add_value_type_to_attr(&mut self, res_id: u32, value_type: u8) {
+        let g = match self.get_package_group_index(pkg_of(res_id)) {
+            Some(g) => g,
+            None => return,
+        };
+        let id = self.package_groups[g].id;
+        let type_id = type_of(res_id);
+        let entry_id = entry_of(res_id);
+        // Walk packages like ResPackageGroup.getEntry.
+        let group = &mut self.package_groups[g];
+        let alias = *group.base().aliases.get(&res_id).unwrap_or(&res_id);
+        let key = (alias, String::new());
+        for pkg in group.packages.iter_mut() {
+            if let Some(entry) = pkg.entries.get_mut(&key) {
+                if let ResValue::Bag(crate::res::values::BagValue::Attr(a)) = &mut entry.value {
+                    a.add_value_type(value_type);
+                }
+                return;
+            }
+        }
+        let _ = (id, type_id, entry_id);
+    }
+}
+
+pub type TextValue = Text;
