@@ -1,18 +1,12 @@
 # apktool-rs
 
-Experimental Rust port of [apktool](https://ibotpeaches.github.io/Apktool/).
+Rust port of [apktool](https://ibotpeaches.github.io/Apktool/).
 
-## Status
-
-Decode path (`apktool d`) is partially implemented; build (`apktool b`) is not yet available.
-The goal is byte-identical decode output compared with the system `apktool` reference.
-
-## Requirements
-
-- Rust toolchain (edition 2021)
-- System `apktool` (used as the reference implementation for parity checks)
+Decode (`apktool d`) is partially implemented; build (`apktool b`) is not yet available. Output is intended to match system `apktool` byte for byte.
 
 ## Build and test
+
+Requires Rust (edition 2021). Parity checks also require system `apktool` and Python 3.
 
 ```sh
 cargo build
@@ -23,4 +17,10 @@ cargo test
 
 ```sh
 cargo run -- decode -f -o apk.out sample.apk
+```
+
+Compare decoded output with system `apktool`:
+
+```sh
+scripts/parity.sh sample.apk
 ```

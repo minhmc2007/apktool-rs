@@ -1,58 +1,43 @@
-// ResStringEncoder ported from brut.androlib.res.xml.ResStringEncoder.
-// All index arithmetic operates on UTF-16 code units, exactly like Java.
 use crate::res::stringpool::{Span, Text};
-
 pub const ATTR_TYPE_COLOR: u32 = 1 << 4;
 pub const ATTR_TYPE_INTEGER: u32 = 1 << 2;
 pub const ATTR_TYPE_FLOAT: u32 = 1 << 5;
 pub const ATTR_TYPE_DIMENSION: u32 = 1 << 6;
 pub const ATTR_TYPE_FRACTION: u32 = 1 << 7;
 pub const ATTR_TYPE_ANY: u32 = 0x0000FFFF;
-
 pub fn encode_text_value(text: &Text) -> String {
     match text {
         Text::Raw(s) => encode_raw_string(s, 0),
-        Text::Styled(..) => encode_styled_string(text),
+        Text::Styled(s, spans) => encode_styled_string(s, spans),
     }
 }
-
 pub fn encode_attribute_value(text: &Text) -> String {
     encode_attribute_value_typed(text, ATTR_TYPE_ANY)
 }
-
 pub fn encode_attribute_value_typed(text: &Text, attr_type: u32) -> String {
     match text {
-        Text::Styled(..) => encode_styled_string(text),
+        Text::Styled(s, spans) => encode_styled_string(s, spans),
         Text::Raw(s) => encode_raw_string(s, attr_type),
     }
 }
-
 fn units(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
-
 fn units_to_string(u: &[u16]) -> String {
     String::from_utf16_lossy(u)
 }
-
-fn encode_styled_string(text: &Text) -> String {
-    let (str_, spans) = match text {
-        Text::Styled(s, spans) => (s, spans),
-        _ => unreachable!(),
-    };
+fn encode_styled_string(str_: &str, spans: &[Span]) -> String {
     let su = units(str_);
     let len = su.len();
     if len == 0 && spans.is_empty() {
         return String::new();
     }
-
     let mut out: Vec<u16> = Vec::new();
     let mut stack: Vec<&Span> = Vec::new();
     let mut offset = 0usize;
-
     let mut i = 0;
     while i <= spans.len() {
-        let prev_offset = offset;
+        let mut prev_offset = offset;
         let span = if i < spans.len() {
             offset = spans[i].first_char as usize;
             Some(&spans[i])
@@ -60,9 +45,6 @@ fn encode_styled_string(text: &Text) -> String {
             offset = len;
             None
         };
-
-        // Close nested spans that end before the current offset.
-        let mut prev_offset = prev_offset;
         while let Some(prev_span) = stack.last().copied() {
             if (prev_span.last_char as usize) < offset {
                 stack.pop();
@@ -78,25 +60,17 @@ fn encode_styled_string(text: &Text) -> String {
                 break;
             }
         }
-
-        // Ignore spans that start beyond nested spans.
         if prev_offset > offset {
             i += 1;
             continue;
         }
-
-        // Flush any text between tags.
         if prev_offset < offset {
             append_escaped_string(&mut out, &su, prev_offset, offset, 0, true);
         }
-
-        // Break if all spans have been handled.
         let span = match span {
             Some(s) => s,
             None => break,
         };
-
-        // Start current span.
         let span_end = span.last_char as usize + 1;
         let tag = &span.tag;
         let tag_end = tag.find(';').unwrap_or(tag.len());
@@ -104,11 +78,8 @@ fn encode_styled_string(text: &Text) -> String {
             i += 1;
             continue;
         }
-
         out.push('<' as u16);
         out.extend_from_slice(&units(&tag[..tag_end]));
-
-        // Append the attributes.
         if tag_end < tag.len() {
             for attr in split_tag_attrs(&tag[tag_end + 1..]) {
                 if attr.is_empty() {
@@ -128,41 +99,39 @@ fn encode_styled_string(text: &Text) -> String {
                 out.push('"' as u16);
             }
         }
-
-        // Write as a self-closing tag if needed.
         if offset == span_end {
             out.extend_from_slice(&units("/>"));
             i += 1;
             continue;
         }
-
         out.push('>' as u16);
         stack.push(span);
         i += 1;
     }
-
     units_to_string(&out)
 }
-
-/// Java pattern: ";(?=[\\p{L}_][\\p{L}\\p{N}_.-]*=)"
 fn split_tag_attrs(s: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut start = 0usize;
-    let chars: Vec<char> = s.chars().collect();
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
     let mut ci = 0;
     while ci < chars.len() {
-        if chars[ci] == ';' {
+        if chars[ci].1 == ';' {
+            let sep = chars[ci].0;
             let mut j = ci + 1;
-            if j < chars.len() && (chars[j].is_alphabetic() || chars[j] == '_') {
+            if j < chars.len() && (chars[j].1.is_alphabetic() || chars[j].1 == '_') {
                 j += 1;
                 while j < chars.len()
-                    && (chars[j].is_alphanumeric() || chars[j] == '_' || chars[j] == '.' || chars[j] == '-')
+                    && (chars[j].1.is_alphanumeric()
+                        || chars[j].1 == '_'
+                        || chars[j].1 == '.'
+                        || chars[j].1 == '-')
                 {
                     j += 1;
                 }
-                if j < chars.len() && chars[j] == '=' {
-                    parts.push(s[start..ci].to_string());
-                    start = ci + 1;
+                if j < chars.len() && chars[j].1 == '=' {
+                    parts.push(s[start..sep].to_string());
+                    start = sep + 1;
                 }
             }
         }
@@ -171,7 +140,6 @@ fn split_tag_attrs(s: &str) -> Vec<String> {
     parts.push(s[start..].to_string());
     parts
 }
-
 fn encode_raw_string(s: &str, attr_type: u32) -> String {
     let su = units(s);
     let len = su.len();
@@ -188,8 +156,14 @@ fn encode_raw_string(s: &str, attr_type: u32) -> String {
     }
     out_str
 }
-
-fn append_escaped_string(out: &mut Vec<u16>, su: &[u16], start: usize, end: usize, attr_type: u32, styled: bool) {
+fn append_escaped_string(
+    out: &mut Vec<u16>,
+    su: &[u16],
+    start: usize,
+    end: usize,
+    attr_type: u32,
+    styled: bool,
+) {
     let len = su.len();
     let offset = out.len();
     let mut quote = false;
@@ -237,7 +211,6 @@ fn append_escaped_string(out: &mut Vec<u16>, su: &[u16], start: usize, end: usiz
                 out.push(ch);
             }
         } else {
-            // Java: high surrogate followed by a valid low surrogate is written raw.
             let is_high = (0xD800..0xDC00).contains(&ch32);
             if is_high && i + 1 < end {
                 let low = su[i + 1] as u32;
@@ -251,7 +224,6 @@ fn append_escaped_string(out: &mut Vec<u16>, su: &[u16], start: usize, end: usiz
                     continue;
                 }
             }
-            // Non-printable: Java-style unicode escape (skip trailing NUL).
             if ch32 == 0 && i == len - 1 {
                 break;
             }
@@ -266,12 +238,12 @@ fn append_escaped_string(out: &mut Vec<u16>, su: &[u16], start: usize, end: usiz
         out.push('"' as u16);
     }
 }
-
-fn is_printable_u32(c: u32) -> bool {
-    (0x20..=0x7E).contains(&c) || (0xA0..=0xD7FF).contains(&c) || (0xE000..=0xFDCF).contains(&c)
+pub(crate) fn is_printable_u32(c: u32) -> bool {
+    (0x20..=0x7E).contains(&c)
+        || (0xA0..=0xD7FF).contains(&c)
+        || (0xE000..=0xFDCF).contains(&c)
         || (0xFDF0..=0xFFFD).contains(&c)
 }
-
 fn is_ambiguous_string(text: &str, attr_type: u32) -> bool {
     let u = units(text);
     let len = u.len();
@@ -279,8 +251,6 @@ fn is_ambiguous_string(text: &str, attr_type: u32) -> bool {
         return false;
     }
     let ch32 = u[0] as u32;
-
-    // Check for a reference.
     if ch32 == '@' as u32 {
         if len == 5
             && u[1] == 'n' as u16
@@ -309,12 +279,9 @@ fn is_ambiguous_string(text: &str, attr_type: u32) -> bool {
     if ch32 == '?' as u32 {
         return len > 1;
     }
-
     if attr_type == 0 {
         return false;
     }
-
-    // Check for a color.
     if ch32 == '#' as u32 {
         if (attr_type & ATTR_TYPE_COLOR) != 0 {
             if parse_color(text).is_some() {
@@ -323,15 +290,11 @@ fn is_ambiguous_string(text: &str, attr_type: u32) -> bool {
         }
         return false;
     }
-
-    // Check for an integer.
     if (attr_type & ATTR_TYPE_INTEGER) != 0 {
         if parse_int(text).is_some() {
             return true;
         }
     }
-
-    // Check for a float or a complex value.
     let check_float = (attr_type & ATTR_TYPE_FLOAT) != 0;
     let check_dimen = (attr_type & ATTR_TYPE_DIMENSION) != 0;
     let check_fraction = (attr_type & ATTR_TYPE_FRACTION) != 0;
@@ -354,14 +317,13 @@ fn is_ambiguous_string(text: &str, attr_type: u32) -> bool {
             }
         }
         if (check_float && suffix_len == 0) || suffix_len > 0 {
-            if parse_float(&text[..len - suffix_len]).is_some() {
+            if parse_float(&text[..text.len() - suffix_len]).is_some() {
                 return true;
             }
         }
     }
     false
 }
-
 fn append_tag_attribute_value(out: &mut Vec<u16>, s: &[u16]) {
     let mut prev: u16 = 0;
     let mut prev2: u16 = 0;
@@ -388,7 +350,6 @@ fn append_tag_attribute_value(out: &mut Vec<u16>, s: &[u16]) {
         prev = ch;
     }
 }
-
 pub fn normalize_format_specifiers(s: &str) -> String {
     if s.is_empty() {
         return s.to_string();
@@ -412,8 +373,6 @@ pub fn normalize_format_specifiers(s: &str) -> String {
     out.extend_from_slice(&u[i..]);
     units_to_string(&out)
 }
-
-/// Returns (sequential offsets, positional offsets) in UTF-16 unit indices.
 pub fn find_format_specifiers(s: &str) -> (Vec<usize>, Vec<usize>) {
     let mut sequential = Vec::new();
     let mut positional = Vec::new();
@@ -438,10 +397,10 @@ pub fn find_format_specifiers(s: &str) -> (Vec<usize>, Vec<usize>) {
         if ch == '%' as u16 {
             continue;
         }
-        if (ch as u32 as u8).is_ascii_digit() && j < len {
+        if (0x30..=0x39).contains(&(ch as u32)) && j < len {
             ch = u[j];
             j += 1;
-            while (ch as u32 as u8).is_ascii_digit() && j < len {
+            while (0x30..=0x39).contains(&(ch as u32)) && j < len {
                 ch = u[j];
                 j += 1;
             }
@@ -454,11 +413,6 @@ pub fn find_format_specifiers(s: &str) -> (Vec<usize>, Vec<usize>) {
     }
     (sequential, positional)
 }
-
-// ---------------------------------------------------------------------------
-// Java-compatible parsing used only for the ambiguity check.
-// ---------------------------------------------------------------------------
-
 pub fn parse_color(text: &str) -> Option<u32> {
     let chars: Vec<char> = text.chars().collect();
     let len = chars.len();
@@ -498,7 +452,6 @@ pub fn parse_color(text: &str) -> Option<u32> {
         _ => None,
     }
 }
-
 fn parse_hex(c: char) -> Option<u32> {
     match c {
         '0'..='9' => Some(c as u32 - '0' as u32),
@@ -507,21 +460,19 @@ fn parse_hex(c: char) -> Option<u32> {
         _ => None,
     }
 }
-
-/// Java TextUtils.parseInt: dec or 0x hex, rejecting signs on hex.
 pub fn parse_int(text: &str) -> Option<i32> {
     let chars: Vec<char> = text.chars().collect();
     let len = chars.len();
     if len == 0 {
         return None;
     }
-    let mut i = 0;
     let negative = chars[0] == '-';
-    if (negative || chars[0] == '+') && {
-        i += 1;
-        i == len
-    } {
-        return None;
+    let mut i = 0;
+    if negative || chars[0] == '+' {
+        i = 1;
+        if i == len {
+            return None;
+        }
     }
     if i + 1 < len && chars[i] == '0' && (chars[i + 1] == 'x' || chars[i + 1] == 'X') {
         if negative {
@@ -555,11 +506,12 @@ pub fn parse_int(text: &str) -> Option<i32> {
             return None;
         }
     }
-    Some(if negative { (-value) as i32 } else { value as i32 })
+    Some(if negative {
+        (-value) as i32
+    } else {
+        value as i32
+    })
 }
-
-/// Java TextUtils.parseFloat (decimal and hex float); only the accept/reject
-/// behavior matters for the ambiguity check.
 pub fn parse_float(text: &str) -> Option<f32> {
     let t = text.trim();
     if t.is_empty() {

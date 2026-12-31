@@ -1,12 +1,10 @@
-// Value model ported from brut.androlib.res.table.value.*.
 use crate::res::encoder::{
-    encode_attribute_value_typed, encode_text_value, encode_attribute_value, normalize_format_specifiers, ATTR_TYPE_ANY,
+    encode_attribute_value, encode_attribute_value_typed, encode_text_value,
+    find_format_specifiers, normalize_format_specifiers, ATTR_TYPE_ANY,
 };
 use crate::res::serializer::ResXmlSerializer;
 use crate::res::stringpool::Text;
-use crate::res::table::{entry_of, pkg_of, type_of, ResTable};
-
-// ResValue type constants.
+use crate::res::table::{pkg_of, type_of, ResTable};
 pub const TYPE_NULL: u8 = 0x00;
 pub const TYPE_REFERENCE: u8 = 0x01;
 pub const TYPE_ATTRIBUTE: u8 = 0x02;
@@ -27,24 +25,18 @@ pub const TYPE_INT_COLOR_ARGB4: u8 = 0x1E;
 pub const TYPE_INT_COLOR_RGB4: u8 = 0x1F;
 pub const TYPE_LAST_COLOR_INT: u8 = 0x1F;
 pub const TYPE_LAST_INT: u8 = 0x1F;
-
 pub const DATA_NULL_UNDEFINED: i32 = 0;
 pub const DATA_NULL_EMPTY: i32 = 1;
-
-// Attr bag keys.
 pub const ATTR_TYPE_KEY: u32 = 0x01000000;
 pub const ATTR_MIN_KEY: u32 = 0x01000001;
 pub const ATTR_MAX_KEY: u32 = 0x01000002;
 pub const ATTR_L10N_KEY: u32 = 0x01000003;
-
-// Plurals bag keys.
 pub const ATTR_OTHER: u32 = 0x01000004;
 pub const ATTR_ZERO: u32 = 0x01000005;
 pub const ATTR_ONE: u32 = 0x01000006;
 pub const ATTR_TWO: u32 = 0x01000007;
 pub const ATTR_FEW: u32 = 0x01000008;
 pub const ATTR_MANY: u32 = 0x01000009;
-
 pub const ATTR_TYPE_REFERENCE: u32 = 1 << 0;
 pub const ATTR_TYPE_STRING: u32 = 1 << 1;
 pub const ATTR_TYPE_INTEGER: u32 = 1 << 2;
@@ -55,17 +47,26 @@ pub const ATTR_TYPE_DIMENSION: u32 = 1 << 6;
 pub const ATTR_TYPE_FRACTION: u32 = 1 << 7;
 pub const ATTR_TYPE_ENUM: u32 = 1 << 16;
 pub const ATTR_TYPE_FLAGS: u32 = 1 << 17;
-
 #[derive(Debug, Clone)]
 pub enum ResValue {
-    Primitive { vtype: u8, data: i32 },
-    Str { text: Text },
-    Ref { group_id: u8, res_id: u32, as_attr: bool },
-    FileRef { path: String },
+    Primitive {
+        vtype: u8,
+        data: i32,
+    },
+    Str {
+        text: Text,
+    },
+    Ref {
+        group_id: u8,
+        res_id: u32,
+        as_attr: bool,
+    },
+    FileRef {
+        path: String,
+    },
     CustomId,
     Bag(BagValue),
 }
-
 #[derive(Debug, Clone)]
 pub enum BagValue {
     Attr(AttrData),
@@ -73,22 +74,19 @@ pub enum BagValue {
     Array(Vec<ResValue>),
     Plurals(Vec<(u32, ResValue)>),
 }
-
 #[derive(Debug, Clone)]
 pub struct Symbol {
     pub group_id: u8,
     pub key_id: u32,
-    pub value: i32, // ResPrimitive data
+    pub value: i32,
     pub value_type: u8,
 }
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum AttrKind {
     Plain,
     Enum,
     Flags,
 }
-
 #[derive(Debug, Clone)]
 pub struct AttrData {
     pub parent_group: u8,
@@ -100,7 +98,6 @@ pub struct AttrData {
     pub symbols: Vec<Symbol>,
     pub kind: AttrKind,
 }
-
 impl AttrData {
     pub fn default_attr() -> AttrData {
         AttrData {
@@ -114,13 +111,11 @@ impl AttrData {
             kind: AttrKind::Plain,
         }
     }
-
     pub fn parse(parent_group: u8, parent_id: u32, raw_items: &[(u32, ResValue)]) -> AttrData {
         let mut attr_type = ATTR_TYPE_ANY;
         let mut min = i32::MIN;
         let mut max = i32::MAX;
         let mut l10n = 0;
-
         let mut i = 0;
         let n = raw_items.len();
         while i < n {
@@ -138,7 +133,6 @@ impl AttrData {
             }
             i += 1;
         }
-
         let mut symbols = Vec::new();
         for (key, value) in &raw_items[i..] {
             let data = match value {
@@ -155,7 +149,6 @@ impl AttrData {
                 },
             });
         }
-
         let kind = if (attr_type & ATTR_TYPE_ENUM) != 0 {
             AttrKind::Enum
         } else if (attr_type & ATTR_TYPE_FLAGS) != 0 {
@@ -163,7 +156,6 @@ impl AttrData {
         } else {
             AttrKind::Plain
         };
-
         AttrData {
             parent_group,
             parent_id,
@@ -175,14 +167,16 @@ impl AttrData {
             kind,
         }
     }
-
-    /// ResAttribute.addValueType
     pub fn add_value_type(&mut self, value_type: u8) {
         if (self.attr_type & ATTR_TYPE_ANY) == ATTR_TYPE_ANY {
             return;
         }
         match value_type {
-            TYPE_NULL | TYPE_REFERENCE | TYPE_DYNAMIC_REFERENCE | TYPE_ATTRIBUTE | TYPE_DYNAMIC_ATTRIBUTE => {
+            TYPE_NULL
+            | TYPE_REFERENCE
+            | TYPE_DYNAMIC_REFERENCE
+            | TYPE_ATTRIBUTE
+            | TYPE_DYNAMIC_ATTRIBUTE => {
                 self.attr_type |= ATTR_TYPE_REFERENCE;
             }
             TYPE_STRING => self.attr_type |= ATTR_TYPE_STRING,
@@ -190,18 +184,18 @@ impl AttrData {
             TYPE_DIMENSION => self.attr_type |= ATTR_TYPE_DIMENSION,
             TYPE_FRACTION => self.attr_type |= ATTR_TYPE_FRACTION,
             TYPE_INT_BOOLEAN => self.attr_type |= ATTR_TYPE_BOOLEAN,
-            t if (TYPE_FIRST_COLOR_INT..=TYPE_LAST_COLOR_INT).contains(&t) => self.attr_type |= ATTR_TYPE_COLOR,
-            t if (TYPE_FIRST_INT..=TYPE_LAST_INT).contains(&t) => self.attr_type |= ATTR_TYPE_INTEGER,
+            t if (TYPE_FIRST_COLOR_INT..=TYPE_LAST_COLOR_INT).contains(&t) => {
+                self.attr_type |= ATTR_TYPE_COLOR
+            }
+            t if (TYPE_FIRST_INT..=TYPE_LAST_INT).contains(&t) => {
+                self.attr_type |= ATTR_TYPE_INTEGER
+            }
             _ => {}
         }
     }
-
-    /// ResAttribute.renderFormat
     pub fn render_format(&self) -> Option<String> {
-        if (self.attr_type & ATTR_TYPE_ANY) == ATTR_TYPE_ANY {
-            return None;
-        }
         const MASKS: [u32; 8] = [
+            ATTR_TYPE_REFERENCE,
             ATTR_TYPE_STRING,
             ATTR_TYPE_INTEGER,
             ATTR_TYPE_BOOLEAN,
@@ -209,9 +203,17 @@ impl AttrData {
             ATTR_TYPE_FLOAT,
             ATTR_TYPE_DIMENSION,
             ATTR_TYPE_FRACTION,
-            ATTR_TYPE_REFERENCE,
         ];
-        const NAMES: [&str; 8] = ["string", "integer", "boolean", "color", "float", "dimension", "fraction", "reference"];
+        const NAMES: [&str; 8] = [
+            "reference",
+            "string",
+            "integer",
+            "boolean",
+            "color",
+            "float",
+            "dimension",
+            "fraction",
+        ];
         let mut sb = String::new();
         for i in 0..MASKS.len() {
             if (self.attr_type & MASKS[i]) != 0 {
@@ -228,25 +230,20 @@ impl AttrData {
         }
     }
 }
-
 #[derive(Debug, Clone)]
 pub struct StyleData {
     pub parent_group: u8,
     pub parent_id: u32,
-    /// (group context, attr res id, value)
     pub items: Vec<(u8, u32, ResValue)>,
 }
-
-// ---------------------------------------------------------------------------
-// Format queries
-// ---------------------------------------------------------------------------
-
 pub fn value_format(v: &ResValue) -> Option<&'static str> {
     match v {
         ResValue::Primitive { vtype, .. } => match *vtype {
-            TYPE_NULL | TYPE_REFERENCE | TYPE_DYNAMIC_REFERENCE | TYPE_ATTRIBUTE | TYPE_DYNAMIC_ATTRIBUTE => {
-                Some("reference")
-            }
+            TYPE_NULL
+            | TYPE_REFERENCE
+            | TYPE_DYNAMIC_REFERENCE
+            | TYPE_ATTRIBUTE
+            | TYPE_DYNAMIC_ATTRIBUTE => Some("reference"),
             TYPE_STRING => Some("string"),
             TYPE_FLOAT => Some("float"),
             TYPE_DIMENSION => Some("dimension"),
@@ -261,12 +258,12 @@ pub fn value_format(v: &ResValue) -> Option<&'static str> {
         _ => None,
     }
 }
-
 fn is_bag_type(type_name: &str) -> bool {
-    matches!(type_name, "array" | "attr" | "^attr-private" | "plurals" | "style")
+    matches!(
+        type_name,
+        "array" | "attr" | "^attr-private" | "plurals" | "style"
+    )
 }
-
-/// ResTypeSpec.isValueCompatible
 pub fn is_value_compatible(type_name: &str, v: &ResValue) -> bool {
     if is_bag_type(type_name) {
         return false;
@@ -290,38 +287,41 @@ pub fn is_value_compatible(type_name: &str, v: &ResValue) -> bool {
     };
     type_formats.contains(&format)
 }
-
-// ---------------------------------------------------------------------------
-// Rendering
-// ---------------------------------------------------------------------------
-
-/// Java Float.toString-compatible rendering.
 pub fn java_float_to_string(value: f32) -> String {
     if value.is_nan() {
         return "NaN".to_string();
     }
     if value.is_infinite() {
-        return if value > 0.0 { "Infinity".into() } else { "-Infinity".into() };
+        return if value > 0.0 {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        };
     }
     if value == 0.0 {
-        return if value.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+        return if value.is_sign_negative() {
+            "-0.0".into()
+        } else {
+            "0.0".into()
+        };
     }
-    // Shortest round-trip digits via Rust's scientific formatter.
-    let sci = format!("{:e}", value); // e.g. "1.234e5", "-1e-4"
-    let (mantissa, exp) = sci.split_once('e').unwrap();
-    let exp: i32 = exp.parse().unwrap();
+    let sci = format!("{:e}", value);
+    let Some((mantissa, exp)) = sci.split_once('e') else {
+        return value.to_string();
+    };
+    let Ok(exp) = exp.parse::<i32>() else {
+        return value.to_string();
+    };
     let neg = mantissa.starts_with('-');
     let mantissa = mantissa.trim_start_matches('-');
     let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
     let digits = digits.trim_end_matches('0');
     let digits = if digits.is_empty() { "0" } else { digits };
     let sign = if neg { "-" } else { "" };
-
     let abs = value.abs();
     if (1e-3..1e7).contains(&abs) {
-        // Plain decimal notation.
         let nd = digits.len() as i32;
-        let point = 1 + exp; // digits before the decimal point
+        let point = 1 + exp;
         let mut out = String::new();
         if point <= 0 {
             out.push_str("0.");
@@ -342,7 +342,6 @@ pub fn java_float_to_string(value: f32) -> String {
         }
         format!("{}{}", sign, out)
     } else {
-        // Scientific notation like Java: d.dddE±x (no plus sign).
         let mut out = String::new();
         out.push_str(&digits[..1]);
         if digits.len() > 1 {
@@ -354,7 +353,6 @@ pub fn java_float_to_string(value: f32) -> String {
         format!("{}{}E{}", sign, out, exp)
     }
 }
-
 fn float_to_string(value: f32) -> String {
     if value == value.trunc() && value.abs() < 9.2e18 {
         format!("{:.1}", value)
@@ -362,8 +360,6 @@ fn float_to_string(value: f32) -> String {
         java_float_to_string(value)
     }
 }
-
-/// ResPrimitive.complexToFloat
 fn complex_to_float(complex: u32) -> f32 {
     const MANTISSA_MULT: f32 = 1.0 / 256.0;
     const RADIX_MULTS: [f32; 4] = [
@@ -375,59 +371,69 @@ fn complex_to_float(complex: u32) -> f32 {
     let mantissa = (complex & 0xFFFFFF00) as i32;
     mantissa as f32 * RADIX_MULTS[((complex >> 4) & 0x3) as usize]
 }
-
+fn fix_ref_id(group_id: u8, res_id: u32) -> u32 {
+    if pkg_of(res_id) == 0 && group_id != 0 {
+        ((group_id as u32) << 24) | (res_id & 0x00FFFFFF)
+    } else {
+        res_id
+    }
+}
 impl ResValue {
-    /// ResItem.parse
     pub fn parse_item(group_id: u8, vtype: u8, data: i32) -> ResValue {
         match vtype {
             TYPE_NULL => {
                 if data == DATA_NULL_EMPTY {
-                    ResValue::Primitive { vtype: TYPE_NULL, data: DATA_NULL_EMPTY }
+                    ResValue::Primitive {
+                        vtype: TYPE_NULL,
+                        data: DATA_NULL_EMPTY,
+                    }
                 } else {
-                    ResValue::Primitive { vtype: TYPE_NULL, data: DATA_NULL_UNDEFINED }
+                    ResValue::Primitive {
+                        vtype: TYPE_NULL,
+                        data: DATA_NULL_UNDEFINED,
+                    }
                 }
             }
-            TYPE_REFERENCE | TYPE_DYNAMIC_REFERENCE => ResValue::Ref { group_id, res_id: data as u32, as_attr: false },
-            TYPE_ATTRIBUTE | TYPE_DYNAMIC_ATTRIBUTE => ResValue::Ref { group_id, res_id: data as u32, as_attr: true },
+            TYPE_REFERENCE | TYPE_DYNAMIC_REFERENCE => ResValue::Ref {
+                group_id,
+                res_id: data as u32,
+                as_attr: false,
+            },
+            TYPE_ATTRIBUTE | TYPE_DYNAMIC_ATTRIBUTE => ResValue::Ref {
+                group_id,
+                res_id: data as u32,
+                as_attr: true,
+            },
             TYPE_FLOAT | TYPE_DIMENSION | TYPE_FRACTION => ResValue::Primitive { vtype, data },
-            t if (TYPE_FIRST_INT..=TYPE_LAST_INT).contains(&t) => ResValue::Primitive { vtype, data },
-            _ => ResValue::Primitive { vtype: TYPE_NULL, data: DATA_NULL_UNDEFINED },
+            t if (TYPE_FIRST_INT..=TYPE_LAST_INT).contains(&t) => {
+                ResValue::Primitive { vtype, data }
+            }
+            _ => ResValue::Primitive {
+                vtype: TYPE_NULL,
+                data: DATA_NULL_UNDEFINED,
+            },
         }
     }
-
     pub fn is_primitive(&self) -> bool {
         matches!(self, ResValue::Primitive { .. })
     }
-
     pub fn primitive_data(&self) -> Option<i32> {
         match self {
             ResValue::Primitive { data, .. } => Some(*data),
             _ => None,
         }
     }
-
     pub fn primitive_type(&self) -> Option<u8> {
         match self {
             ResValue::Primitive { vtype, .. } => Some(*vtype),
             _ => None,
         }
     }
-
-    /// ResReference.resolve: fixed-up id + spec lookup.
     pub fn resolve_ref_id(&self, group_id: u8, res_id: u32) -> u32 {
-        if pkg_of(res_id) == 0 && group_id != 0 {
-            return ((group_id as u32) << 24) | (res_id & 0x00FFFFFF);
-        }
-        res_id
+        fix_ref_id(group_id, res_id)
     }
-
-    /// ResReference.toXmlTextValue
     pub fn ref_to_text(t: &ResTable, group_id: u8, res_id: u32, as_attr: bool) -> String {
-        let fixed = if pkg_of(res_id) == 0 && group_id != 0 {
-            ((group_id as u32) << 24) | (res_id & 0x00FFFFFF)
-        } else {
-            res_id
-        };
+        let fixed = fix_ref_id(group_id, res_id);
         let spec = t.resolve_spec(fixed);
         match spec {
             None => "@null".to_string(),
@@ -447,25 +453,30 @@ impl ResValue {
                     } else {
                         String::new()
                     },
-                    if include_type { format!("{}/", type_name) } else { String::new() },
+                    if include_type {
+                        format!("{}/", type_name)
+                    } else {
+                        String::new()
+                    },
                     spec.name
                 )
             }
         }
     }
-
-    /// ResPrimitive.toXmlTextValue / ResString / ResReference dispatch.
     pub fn to_xml_text_value(&self, t: &ResTable) -> String {
         match self {
             ResValue::Primitive { vtype, data } => primitive_to_text(*vtype, *data),
             ResValue::Str { text } => encode_text_value(text),
-            ResValue::Ref { group_id, res_id, as_attr } => ResValue::ref_to_text(t, *group_id, *res_id, *as_attr),
+            ResValue::Ref {
+                group_id,
+                res_id,
+                as_attr,
+            } => ResValue::ref_to_text(t, *group_id, *res_id, *as_attr),
             ResValue::CustomId => String::new(),
             ResValue::FileRef { path } => path.clone(),
             ResValue::Bag(_) => String::new(),
         }
     }
-
     pub fn to_xml_attr_value(&self, t: &ResTable) -> String {
         match self {
             ResValue::Str { text } => encode_attribute_value(text),
@@ -473,7 +484,6 @@ impl ResValue {
         }
     }
 }
-
 pub fn primitive_to_text(vtype: u8, data: i32) -> String {
     match vtype {
         TYPE_NULL => {
@@ -489,7 +499,7 @@ pub fn primitive_to_text(vtype: u8, data: i32) -> String {
             let unit_type = (data as u32) & 0xF;
             match unit_type {
                 0 => value.push_str("px"),
-                1 => value.push_str("dp"),
+                1 => value.push_str("dip"),
                 2 => value.push_str("sp"),
                 3 => value.push_str("pt"),
                 4 => value.push_str("in"),
@@ -515,38 +525,17 @@ pub fn primitive_to_text(vtype: u8, data: i32) -> String {
                 "false".to_string()
             }
         }
-        t if (TYPE_FIRST_COLOR_INT..=TYPE_LAST_COLOR_INT).contains(&t) => match t {
-            TYPE_INT_COLOR_RGB8 => format!("#{:06x}", (data as u32) & 0xFFFFFF),
-            TYPE_INT_COLOR_ARGB4 => format!(
-                "#{:x}{:x}{:x}{:x}",
-                ((data as u32) >> 28) & 0xF,
-                ((data as u32) >> 20) & 0xF,
-                ((data as u32) >> 12) & 0xF,
-                ((data as u32) >> 4) & 0xF
-            ),
-            TYPE_INT_COLOR_RGB4 => format!(
-                "#{:x}{:x}{:x}",
-                ((data as u32) >> 20) & 0xF,
-                ((data as u32) >> 12) & 0xF,
-                ((data as u32) >> 4) & 0xF
-            ),
-            _ => format!("#{:08x}", data as u32),
-        },
+        t if (TYPE_FIRST_COLOR_INT..=TYPE_LAST_COLOR_INT).contains(&t) => {
+            format!("#{:08x}", data as u32)
+        }
         t if (TYPE_FIRST_INT..=TYPE_LAST_INT).contains(&t) => match t {
-            TYPE_INT_HEX => format!("0x{:x}", data),
+            TYPE_INT_HEX => format!("0x{:08x}", data as u32),
             _ => data.to_string(),
         },
         _ => String::new(),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Attribute value formatting (ResAttribute.formatValue)
-// ---------------------------------------------------------------------------
-
-/// ResEnum/ResFlags formatValueFromSymbols + ResAttribute.formatValue.
 pub fn attr_format_value(attr: &AttrData, t: &ResTable, value: &ResValue, as_attr: bool) -> String {
-    // formatValueFromSymbols
     let formatted = match attr.kind {
         AttrKind::Enum => format_from_enum_symbols(attr, t, value),
         AttrKind::Flags => format_from_flag_symbols(attr, t, value),
@@ -555,29 +544,23 @@ pub fn attr_format_value(attr: &AttrData, t: &ResTable, value: &ResValue, as_att
     if let Some(f) = formatted {
         return f;
     }
-
     if as_attr {
         if let ResValue::Str { text } = value {
             return encode_attribute_value_typed(text, attr.attr_type);
         }
-    }
-
-    if as_attr {
         value.to_xml_attr_value(t)
     } else {
         value.to_xml_text_value(t)
     }
 }
-
 fn is_symbol_value_type(value: &ResValue) -> Option<i32> {
-    if let Some(vtype) = value.primitive_type() {
-        if vtype == TYPE_INT_DEC || vtype == TYPE_INT_HEX {
-            return value.primitive_data();
-        }
+    let vtype = value.primitive_type()?;
+    if vtype == TYPE_INT_DEC || vtype == TYPE_INT_HEX {
+        value.primitive_data()
+    } else {
+        None
     }
-    None
 }
-
 fn format_from_enum_symbols(attr: &AttrData, t: &ResTable, value: &ResValue) -> Option<String> {
     let data = is_symbol_value_type(value)?;
     let mut formatted: Option<String> = None;
@@ -585,191 +568,185 @@ fn format_from_enum_symbols(attr: &AttrData, t: &ResTable, value: &ResValue) -> 
         if symbol.value != data {
             continue;
         }
-        let fixed = t_resolve_fix(t, symbol.group_id, symbol.key_id);
-        let spec = t.resolve_spec(fixed);
-        match spec {
-            None => continue,
-            Some(spec) => {
-                formatted = Some(spec.name.clone());
-                if data == -1 && spec.name == "fill_parent" {
-                    continue;
-                }
-                break;
-            }
+        let fixed = fix_ref_id(symbol.group_id, symbol.key_id);
+        let Some(spec) = t.resolve_spec(fixed) else {
+            continue;
+        };
+        formatted = Some(spec.name.clone());
+        if data == -1 && spec.name == "match_parent" {
+            continue;
         }
+        break;
     }
     formatted
 }
-
 fn format_from_flag_symbols(attr: &AttrData, t: &ResTable, value: &ResValue) -> Option<String> {
     let data = is_symbol_value_type(value)?;
-    // Sorted symbols: by bit count desc, then raw value asc.
     let mut sorted: Vec<&Symbol> = attr.symbols.iter().collect();
     sorted.sort_by(|a, b| {
         let bc_a = (a.value as u32).count_ones();
         let bc_b = (b.value as u32).count_ones();
-        bc_b.cmp(&bc_a).then(a.value.cmp(&b.value))
+        bc_b.cmp(&bc_a)
     });
-
-    let mut symbols: Vec<&Symbol> = Vec::new();
+    let mut selected: Vec<&Symbol> = Vec::new();
     if data == 0 {
-        for symbol in &sorted {
+        for symbol in sorted {
             if symbol.value == 0 {
-                symbols.push(symbol);
+                selected.push(symbol);
             }
         }
     } else {
-        let mut mask: i32 = 0;
-        for symbol in &sorted {
+        for symbol in sorted {
             let flag = symbol.value;
-            if (data & flag) != flag || (mask & flag) == flag {
+            if (data & flag) != flag {
                 continue;
             }
-            symbols.push(symbol);
-            mask |= flag;
-            if mask == data {
-                break;
+            if selected.iter().any(|s| (s.value & flag) == flag) {
+                continue;
             }
-        }
-        if mask != data {
-            return None;
-        }
-        // Filter out redundant flags.
-        if symbols.len() > 2 {
-            let mut filtered: Vec<&Symbol> = Vec::new();
-            for i in 0..symbols.len() {
-                let mut m = 0;
-                for j in 0..symbols.len() {
-                    if j != i {
-                        m |= symbols[j].value;
-                    }
-                }
-                if (symbols[i].value & !m) == 0 {
-                    continue;
-                }
-                filtered.push(symbols[i]);
-            }
-            symbols = filtered;
+            selected.push(symbol);
         }
     }
-
     let mut sb = String::new();
-    for symbol in symbols.iter() {
-        let fixed = t_resolve_fix(t, symbol.group_id, symbol.key_id);
-        let spec = t.resolve_spec(fixed);
-        if let Some(spec) = spec {
+    for symbol in selected {
+        let fixed = fix_ref_id(symbol.group_id, symbol.key_id);
+        if let Some(spec) = t.resolve_spec(fixed) {
             if !sb.is_empty() {
                 sb.push('|');
             }
             sb.push_str(&spec.name);
         }
     }
-    if symbols.is_empty() {
+    if sb.is_empty() {
         None
     } else {
         Some(sb)
     }
 }
-
-fn t_resolve_fix(_t: &ResTable, group_id: u8, res_id: u32) -> u32 {
-    if pkg_of(res_id) == 0 && group_id != 0 {
-        ((group_id as u32) << 24) | (res_id & 0x00FFFFFF)
-    } else {
-        res_id
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Values XML serialization
-// ---------------------------------------------------------------------------
-
 pub struct EntryCtx {
-    pub type_name: String, // type spec name
+    pub type_name: String,
     pub entry_name: String,
     pub res_id: u32,
 }
-
+fn scalar_java_type(v: &ResValue) -> Option<&'static str> {
+    match v {
+        ResValue::Primitive { vtype, data } => match *vtype {
+            TYPE_NULL => {
+                if *data == DATA_NULL_UNDEFINED {
+                    Some("string")
+                } else if *data == DATA_NULL_EMPTY {
+                    Some("integer")
+                } else {
+                    Some("reference")
+                }
+            }
+            TYPE_REFERENCE | TYPE_DYNAMIC_REFERENCE | TYPE_ATTRIBUTE | TYPE_DYNAMIC_ATTRIBUTE => {
+                Some("reference")
+            }
+            TYPE_STRING => Some("string"),
+            TYPE_FLOAT => Some("float"),
+            TYPE_DIMENSION => Some("dimen"),
+            TYPE_FRACTION => Some("fraction"),
+            TYPE_INT_BOOLEAN => Some("bool"),
+            t if (TYPE_FIRST_COLOR_INT..=TYPE_LAST_COLOR_INT).contains(&t) => Some("color"),
+            t if (TYPE_FIRST_INT..=TYPE_LAST_INT).contains(&t) => Some("integer"),
+            _ => None,
+        },
+        ResValue::Str { .. } => Some("string"),
+        ResValue::Ref { .. } => Some("reference"),
+        _ => None,
+    }
+}
 impl ResValue {
-    /// serializeToValuesXml for item values (ResPrimitive, ResString, ResReference, ResCustom).
-    pub fn serialize_to_values_xml(&self, serial: &mut ResXmlSerializer, t: &ResTable, ctx: &EntryCtx) {
+    pub fn serialize_to_values_xml(
+        &self,
+        serial: &mut ResXmlSerializer,
+        t: &ResTable,
+        ctx: &EntryCtx,
+    ) {
         match self {
             ResValue::CustomId => {
-                // ResCustom.ID: always an <id> tag, no compatibility check.
-                serial.start_tag(None, "id");
+                serial.start_tag(None, "item");
+                serial.attribute(None, "type", &ctx.type_name);
                 serial.attribute(None, "name", &ctx.entry_name);
-                serial.end_tag(None, "id");
+                serial.end_tag(None, "item");
             }
             ResValue::Bag(_) => {}
             _ => {
-                let as_item = !is_value_compatible(&ctx.type_name, self);
+                let mtype = scalar_java_type(self).unwrap_or("");
+                let mut as_item = mtype != "reference" && ctx.type_name != mtype;
+                let mut body = self.to_xml_text_value(t);
+                if !ctx.type_name.eq_ignore_ascii_case("color")
+                    && body.contains('@')
+                    && !ctx.type_name.contains("string")
+                {
+                    as_item = true;
+                }
+                if ctx.entry_name.starts_with(crate::res::table::DUMMY_PREFIX) {
+                    as_item = true;
+                }
+                if ctx.type_name.eq_ignore_ascii_case("id") && !body.is_empty() {
+                    body.clear();
+                }
                 let tag = if as_item { "item" } else { &ctx.type_name };
                 serial.start_tag(None, tag);
                 if as_item {
                     serial.attribute(None, "type", &ctx.type_name);
                 }
                 serial.attribute(None, "name", &ctx.entry_name);
-                if as_item {
-                    if let Some(f) = value_format(self) {
-                        serial.attribute(None, "format", f);
+                if let ResValue::Str { text } = self {
+                    if !is_formatted(text) {
+                        serial.attribute(None, "formatted", "false");
                     }
                 }
-                match self {
-                    ResValue::Str { text } => {
-                        let raw = !as_item && !is_formatted(text);
-                        if raw {
-                            serial.attribute(None, "formatted", "false");
-                        }
-                        let body = self.to_xml_text_value(t);
-                        if !body.is_empty() {
-                            serial.text(&body);
-                        }
-                    }
-                    ResValue::Ref { group_id, res_id, .. } => {
-                        let fixed = t_resolve_fix(t, *group_id, *res_id);
-                        let needs_body = t.resolve_spec(fixed).is_some() || ctx.type_name == "string";
-                        if needs_body {
-                            serial.text(&self.to_xml_text_value(t));
-                        }
-                    }
-                    _ => {
-                        serial.text(&self.to_xml_text_value(t));
-                    }
+                if !body.is_empty() {
+                    serial.text(&body);
                 }
                 serial.end_tag(None, tag);
             }
         }
     }
 }
-
 fn is_formatted(text: &Text) -> bool {
     let s = text.value();
     if s.is_empty() {
         return true;
     }
-    let (sequential, positional) = crate::res::encoder::find_format_specifiers(s);
+    let (sequential, positional) = find_format_specifiers(s);
     sequential.is_empty() || sequential.len() + positional.len() <= 1
 }
-
 impl BagValue {
-    pub fn parse(type_name: &str, group_id: u8, parent_id: u32, raw_items: &[(u32, ResValue)]) -> Option<BagValue> {
+    pub fn parse(
+        type_name: &str,
+        group_id: u8,
+        parent_id: u32,
+        raw_items: &[(u32, ResValue)],
+    ) -> Option<BagValue> {
         match type_name {
-            "array" => Some(BagValue::Array(raw_items.iter().map(|(_, v)| v.clone()).collect())),
-            "attr" | "^attr-private" => {
-                Some(BagValue::Attr(AttrData::parse(group_id, parent_id, raw_items)))
-            }
+            "array" => Some(BagValue::Array(
+                raw_items.iter().map(|(_, v)| v.clone()).collect(),
+            )),
+            "attr" | "^attr-private" => Some(BagValue::Attr(AttrData::parse(
+                group_id, parent_id, raw_items,
+            ))),
             "plurals" => Some(BagValue::Plurals(raw_items.to_vec())),
             "style" => Some(BagValue::Style(StyleData {
                 parent_group: group_id,
                 parent_id,
-                items: raw_items.iter().map(|(k, v)| (group_id, *k, v.clone())).collect(),
+                items: raw_items
+                    .iter()
+                    .map(|(k, v)| (group_id, *k, v.clone()))
+                    .collect(),
             })),
             _ => None,
         }
     }
-}
-
-impl BagValue {
-    pub fn serialize_to_values_xml(&self, serial: &mut ResXmlSerializer, t: &ResTable, ctx: &EntryCtx) {
+    pub fn serialize_to_values_xml(
+        &self,
+        serial: &mut ResXmlSerializer,
+        t: &ResTable,
+        ctx: &EntryCtx,
+    ) {
         match self {
             BagValue::Attr(attr) => serialize_attr(serial, t, ctx, attr),
             BagValue::Style(style) => serialize_style(serial, t, ctx, style),
@@ -778,9 +755,7 @@ impl BagValue {
         }
     }
 }
-
 fn serialize_attr(serial: &mut ResXmlSerializer, t: &ResTable, ctx: &EntryCtx, attr: &AttrData) {
-    let _ = t;
     serial.start_tag(None, "attr");
     serial.attribute(None, "name", &ctx.entry_name);
     if let Some(format) = attr.render_format() {
@@ -792,44 +767,42 @@ fn serialize_attr(serial: &mut ResXmlSerializer, t: &ResTable, ctx: &EntryCtx, a
     if attr.max != i32::MAX {
         serial.attribute(None, "max", &attr.max.to_string());
     }
-    if attr.l10n == 1 {
+    if attr.l10n != 0 {
         serial.attribute(None, "localization", "suggested");
     }
-    // serializeSymbolsToValuesXml
     for symbol in &attr.symbols {
-        let fixed = t_resolve_fix(t, symbol.group_id, symbol.key_id);
-        let spec = t.resolve_spec(fixed);
-        match spec {
-            None => continue,
-            Some(spec) => {
-                let tag = match attr.kind {
-                    AttrKind::Enum => "enum",
-                    AttrKind::Flags => "flag",
-                    AttrKind::Plain => "enum",
-                };
-                serial.start_tag(None, tag);
-                serial.attribute(None, "name", &spec.name);
-                serial.attribute(None, "value", &primitive_to_text(symbol.value_type, symbol.value));
-                serial.end_tag(None, tag);
-            }
-        }
+        let fixed = fix_ref_id(symbol.group_id, symbol.key_id);
+        let name = t
+            .resolve_spec(fixed)
+            .map(|spec| spec.name.clone())
+            .unwrap_or_else(|| "@null".to_string());
+        let (tag, value) = match attr.kind {
+            AttrKind::Flags => ("flag", format!("0x{:08x}", symbol.value as u32)),
+            _ => ("enum", symbol.value.to_string()),
+        };
+        serial.start_tag(None, tag);
+        serial.attribute(None, "name", &name);
+        serial.attribute(None, "value", &value);
+        serial.end_tag(None, tag);
     }
     serial.end_tag(None, "attr");
 }
-
 fn serialize_style(serial: &mut ResXmlSerializer, t: &ResTable, ctx: &EntryCtx, style: &StyleData) {
     serial.start_tag(None, "style");
     serial.attribute(None, "name", &ctx.entry_name);
-    let parent_fixed = t_resolve_fix(t, style.parent_group, style.parent_id);
+    let parent_fixed = fix_ref_id(style.parent_group, style.parent_id);
     if t.resolve_spec(parent_fixed).is_some() {
-        serial.attribute(None, "parent", &ResValue::ref_to_text(t, style.parent_group, style.parent_id, false));
+        serial.attribute(
+            None,
+            "parent",
+            &ResValue::ref_to_text(t, style.parent_group, style.parent_id, false),
+        );
     } else if ctx.entry_name.contains('.') {
         serial.attribute(None, "parent", "");
     }
-
     let mut processed_keys = std::collections::HashSet::new();
     for (group_id, key_id, value) in &style.items {
-        let fixed = t_resolve_fix(t, *group_id, *key_id);
+        let fixed = fix_ref_id(*group_id, *key_id);
         let entry = t.resolve_entry(fixed);
         let key_entry = match entry {
             Some(e) => e,
@@ -839,23 +812,24 @@ fn serialize_style(serial: &mut ResXmlSerializer, t: &ResTable, ctx: &EntryCtx, 
             continue;
         }
         processed_keys.insert(fixed);
-
         let include_package = *group_id != pkg_of(key_entry.res_id);
         let key_name = if include_package {
-            format!("{}:{}", t.package_group_name(pkg_of(key_entry.res_id)).unwrap_or_default(), key_entry_name(t, key_entry))
+            format!(
+                "{}:{}",
+                t.package_group_name(pkg_of(key_entry.res_id))
+                    .unwrap_or_default(),
+                key_entry_name(t, key_entry)
+            )
         } else {
             key_entry_name(t, key_entry)
         };
-
-        // Format the value with the attribute entry's value.
-        let body = match attr_meta_of_entry(t, key_entry) {
+        let body = match attr_meta_of_entry(key_entry) {
             Some(attr) => attr_format_value(&attr, t, value, false),
             None => {
                 let default_attr = AttrData::default_attr();
                 attr_format_value(&default_attr, t, value, false)
             }
         };
-
         serial.start_tag(None, "item");
         serial.attribute(None, "name", &key_name);
         serial.text(&body);
@@ -863,32 +837,39 @@ fn serialize_style(serial: &mut ResXmlSerializer, t: &ResTable, ctx: &EntryCtx, 
     }
     serial.end_tag(None, "style");
 }
-
 fn key_entry_name(t: &ResTable, entry: &crate::res::table::ResEntry) -> String {
     match t.resolve_spec(entry.res_id) {
         Some(spec) => spec.name.clone(),
         None => String::new(),
     }
 }
-
-fn attr_meta_of_entry(t: &ResTable, entry: &crate::res::table::ResEntry) -> Option<AttrData> {
+fn attr_meta_of_entry(entry: &crate::res::table::ResEntry) -> Option<AttrData> {
     match &entry.value {
         ResValue::Bag(BagValue::Attr(a)) => Some(a.clone()),
         _ => None,
     }
 }
-
-fn serialize_array(serial: &mut ResXmlSerializer, t: &ResTable, ctx: &EntryCtx, items: &[ResValue]) {
-    // resolveFormat
+fn serialize_array(
+    serial: &mut ResXmlSerializer,
+    t: &ResTable,
+    ctx: &EntryCtx,
+    items: &[ResValue],
+) {
     let mut format: Option<String> = None;
     for value in items {
-        if let ResValue::Primitive { vtype: TYPE_NULL, .. } = value {
+        if let ResValue::Primitive {
+            vtype: TYPE_NULL, ..
+        } = value
+        {
             continue;
         }
         let item_format = match value {
-            ResValue::Ref { group_id, res_id, .. } => {
-                let fixed = t_resolve_fix(t, *group_id, *res_id);
-                t.resolve_spec(fixed).map(|spec| spec_type_name(t, spec.res_id))
+            ResValue::Ref {
+                group_id, res_id, ..
+            } => {
+                let fixed = fix_ref_id(*group_id, *res_id);
+                t.resolve_spec(fixed)
+                    .map(|spec| spec_type_name(t, spec.res_id))
             }
             _ => value_format(value).map(|s| s.to_string()),
         };
@@ -904,14 +885,16 @@ fn serialize_array(serial: &mut ResXmlSerializer, t: &ResTable, ctx: &EntryCtx, 
             }
         }
     }
-
     let mut tag_name = "array";
     if let Some(f) = &format {
         if f == "string" || f == "integer" {
-            tag_name = if f == "string" { "string-array" } else { "integer-array" };
+            tag_name = if f == "string" {
+                "string-array"
+            } else {
+                "integer-array"
+            };
         }
     }
-
     serial.start_tag(None, tag_name);
     serial.attribute(None, "name", &ctx.entry_name);
     for value in items {
@@ -922,23 +905,29 @@ fn serialize_array(serial: &mut ResXmlSerializer, t: &ResTable, ctx: &EntryCtx, 
     }
     serial.end_tag(None, tag_name);
 }
-
 fn spec_type_name(t: &ResTable, res_id: u32) -> String {
-    t.resolve_spec_type_name(res_id).unwrap_or_else(|| "attr".into())
+    t.resolve_spec_type_name(res_id)
+        .unwrap_or_else(|| "attr".into())
 }
-
-fn serialize_plurals(serial: &mut ResXmlSerializer, t: &ResTable, ctx: &EntryCtx, items: &[(u32, ResValue)]) {
+fn serialize_plurals(
+    serial: &mut ResXmlSerializer,
+    t: &ResTable,
+    ctx: &EntryCtx,
+    items: &[(u32, ResValue)],
+) {
     serial.start_tag(None, "plurals");
     serial.attribute(None, "name", &ctx.entry_name);
-    for (key, value) in items {
-        let quantity = match *key {
-            ATTR_OTHER => "other",
-            ATTR_ZERO => "zero",
-            ATTR_ONE => "one",
-            ATTR_TWO => "two",
-            ATTR_FEW => "few",
-            ATTR_MANY => "many",
-            _ => continue,
+    const ORDER: [(u32, &str); 6] = [
+        (ATTR_OTHER, "other"),
+        (ATTR_ZERO, "zero"),
+        (ATTR_ONE, "one"),
+        (ATTR_TWO, "two"),
+        (ATTR_FEW, "few"),
+        (ATTR_MANY, "many"),
+    ];
+    for (key, quantity) in ORDER {
+        let Some((_, value)) = items.iter().find(|(k, _)| *k == key) else {
+            continue;
         };
         let mut body = value.to_xml_text_value(t);
         if !body.is_empty() {
@@ -951,19 +940,17 @@ fn serialize_plurals(serial: &mut ResXmlSerializer, t: &ResTable, ctx: &EntryCtx
     }
     serial.end_tag(None, "plurals");
 }
-
 impl ResTable {
     pub fn package_group_name(&self, group_id: u8) -> Option<String> {
-        self.get_package_group_index(group_id).map(|i| self.package_groups[i].name.clone())
+        self.get_package_group_index(group_id)
+            .map(|i| self.package_groups[i].name.clone())
     }
-
     pub fn resolve_spec_type_name(&self, res_id: u32) -> Option<String> {
         let g = self.get_package_group_index(pkg_of(res_id))?;
         let group = &self.package_groups[g];
-        // Find the spec, then its type spec name.
         for pkg in &group.packages {
-            let resolved = pkg.resolve_alias_local(res_id);
-            if let Some(spec) = pkg.entry_specs.get(&resolved) {
+            let resolved = pkg.resolve_alias(res_id);
+            if pkg.entry_specs.contains_key(&resolved) {
                 if let Some(ts) = pkg.type_specs.get(&type_of(resolved)) {
                     return Some(ts.name.clone());
                 }
@@ -972,15 +959,8 @@ impl ResTable {
         None
     }
 }
-
 impl crate::res::table::ResPackage {
     pub fn resolve_alias_local(&self, res_id: u32) -> u32 {
-        *self.aliases.get(&res_id).unwrap_or(&res_id)
+        self.resolve_alias(res_id)
     }
-}
-
-// Silence unused warnings for re-exported helpers.
-#[allow(unused)]
-fn entry_of_helper(id: u32) -> u32 {
-    entry_of(id)
 }

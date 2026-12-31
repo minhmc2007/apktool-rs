@@ -1,7 +1,3 @@
-// A minimal non-namespace-aware XML DOM used to mirror apktool's
-// XmlUtils.loadDocument / saveDocument round-trip (used to strip
-// versionCode/versionName from the decoded manifest).
-
 #[derive(Debug, Clone)]
 pub enum Node {
     Element {
@@ -11,20 +7,15 @@ pub enum Node {
     },
     Text(String),
 }
-
 pub struct Document {
     pub root: Node,
 }
-
-/// Parses a text XML document (prolog + one root element).
 pub fn parse(xml: &str) -> Result<Document, String> {
     let mut pos = 0usize;
     let bytes = xml.as_bytes();
-    // Skip prolog.
     while pos < bytes.len() {
         if bytes[pos] == b'<' {
             if xml[pos..].starts_with("<?xml") {
-                // Skip to '?>'.
                 match xml[pos..].find("?>") {
                     Some(end) => {
                         pos += end + 2;
@@ -37,29 +28,27 @@ pub fn parse(xml: &str) -> Result<Document, String> {
         }
         pos += 1;
     }
-    let (node, next) = parse_element(xml, pos)?;
-    // Ignore trailing content (whitespace).
-    let _ = next;
+    let (node, _) = parse_element(xml, pos)?;
     Ok(Document { root: node })
 }
-
 fn parse_element(xml: &str, mut pos: usize) -> Result<(Node, usize), String> {
     if !xml[pos..].starts_with('<') {
         return Err("Expected element".into());
     }
     pos += 1;
     let name_start = pos;
-    while pos < xml.len() && xml.as_bytes()[pos] != b' ' && xml.as_bytes()[pos] != b'>' && xml.as_bytes()[pos] != b'/' {
+    while pos < xml.len()
+        && xml.as_bytes()[pos] != b' '
+        && xml.as_bytes()[pos] != b'>'
+        && xml.as_bytes()[pos] != b'/'
+    {
         pos += 1;
     }
     let name = xml[name_start..pos].to_string();
     let mut attrs: Vec<(String, String)> = Vec::new();
     let mut children: Vec<Node> = Vec::new();
     let mut self_closing = false;
-
-    // Parse attributes.
     loop {
-        // Skip whitespace.
         while pos < xml.len() && xml.as_bytes()[pos] == b' ' {
             pos += 1;
         }
@@ -72,7 +61,6 @@ fn parse_element(xml: &str, mut pos: usize) -> Result<(Node, usize), String> {
             break;
         }
         if b == b'/' {
-            // Self-closing.
             if xml[pos..].starts_with("/>") {
                 pos += 2;
                 self_closing = true;
@@ -80,7 +68,6 @@ fn parse_element(xml: &str, mut pos: usize) -> Result<(Node, usize), String> {
             }
             return Err("Bad tag".into());
         }
-        // Attribute name.
         let ns = pos;
         while pos < xml.len() && xml.as_bytes()[pos] != b'=' {
             pos += 1;
@@ -89,7 +76,7 @@ fn parse_element(xml: &str, mut pos: usize) -> Result<(Node, usize), String> {
             return Err("Expected '='".into());
         }
         let attr_name = xml[ns..pos].trim().to_string();
-        pos += 1; // '='
+        pos += 1;
         while pos < xml.len() && xml.as_bytes()[pos] == b' ' {
             pos += 1;
         }
@@ -108,14 +95,17 @@ fn parse_element(xml: &str, mut pos: usize) -> Result<(Node, usize), String> {
         pos += 1;
         attrs.push((attr_name, unescape(raw_value)));
     }
-
     if self_closing {
-        return Ok((Node::Element { name, attrs, children }, pos));
+        return Ok((
+            Node::Element {
+                name,
+                attrs,
+                children,
+            },
+            pos,
+        ));
     }
-
-    // Parse children until matching end tag.
     loop {
-        // Find next '<'.
         let text_start = pos;
         while pos < xml.len() && xml.as_bytes()[pos] != b'<' {
             pos += 1;
@@ -127,7 +117,6 @@ fn parse_element(xml: &str, mut pos: usize) -> Result<(Node, usize), String> {
             return Err("Unexpected EOF (no end tag)".into());
         }
         if xml[pos..].starts_with("</") {
-            // End tag.
             let end = match xml[pos..].find('>') {
                 Some(e) => pos + e,
                 None => return Err("Bad end tag".into()),
@@ -139,10 +128,15 @@ fn parse_element(xml: &str, mut pos: usize) -> Result<(Node, usize), String> {
         children.push(child);
         pos = next;
     }
-
-    Ok((Node::Element { name, attrs, children }, pos))
+    Ok((
+        Node::Element {
+            name,
+            attrs,
+            children,
+        },
+        pos,
+    ))
 }
-
 fn unescape(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
@@ -158,7 +152,10 @@ fn unescape(s: &str) -> String {
                 "quot" => Some('"'),
                 "apos" => Some('\''),
                 _ => {
-                    if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                    if let Some(hex) = entity
+                        .strip_prefix("#x")
+                        .or_else(|| entity.strip_prefix("#X"))
+                    {
                         u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
                     } else if let Some(dec) = entity.strip_prefix('#') {
                         dec.parse::<u32>().ok().and_then(char::from_u32)
@@ -169,7 +166,7 @@ fn unescape(s: &str) -> String {
             };
             match ch {
                 Some(c) => out.push(c),
-                None => out.push_str(after[..end + 1].to_string().as_str()),
+                None => out.push_str(&after[..end + 1]),
             }
             rest = &after[end + 1..];
         } else {
@@ -180,27 +177,31 @@ fn unescape(s: &str) -> String {
     out.push_str(rest);
     out
 }
-
-/// JDK identity-transformer style serialization (matching XmlUtils.saveDocument output).
 pub fn serialize(doc: &Document) -> String {
     let mut out = String::new();
     serialize_node(&mut out, &doc.root);
     out
 }
-
 fn serialize_node(out: &mut String, node: &Node) {
     match node {
         Node::Text(t) => {
             out.push_str(&escape_text(t));
         }
-        Node::Element { name, attrs, children } => {
+        Node::Element {
+            name,
+            attrs,
+            children,
+        } => {
             out.push('<');
             out.push_str(name);
-            // The JDK identity transformer emits namespace declarations first,
-            // then the remaining attributes sorted by name.
             let mut sorted: Vec<&(String, String)> = attrs.iter().collect();
-            sorted.sort_by(|a, b| cmp_utf16(&a.0, &b.0));
-            sorted.sort_by_key(|a| !a.0.starts_with("xmlns"));
+            sorted.sort_by(|a, b| {
+                let a_xmlns = a.0.starts_with("xmlns");
+                let b_xmlns = b.0.starts_with("xmlns");
+                (!a_xmlns)
+                    .cmp(&!b_xmlns)
+                    .then_with(|| cmp_utf16(&a.0, &b.0))
+            });
             for (a_name, a_value) in sorted {
                 out.push(' ');
                 out.push_str(a_name);
@@ -222,7 +223,6 @@ fn serialize_node(out: &mut String, node: &Node) {
         }
     }
 }
-
 fn escape_text(s: &str) -> String {
     let mut out = String::new();
     for ch in s.chars() {
@@ -236,7 +236,6 @@ fn escape_text(s: &str) -> String {
     }
     out
 }
-
 fn escape_attr(s: &str) -> String {
     let mut out = String::new();
     for ch in s.chars() {
@@ -253,24 +252,23 @@ fn escape_attr(s: &str) -> String {
     }
     out
 }
-
 fn cmp_utf16(a: &str, b: &str) -> std::cmp::Ordering {
     let ua: Vec<u16> = a.encode_utf16().collect();
     let ub: Vec<u16> = b.encode_utf16().collect();
     ua.cmp(&ub)
 }
-
 impl Document {
-    /// Finds elements by tag name (recursive, document order).
     pub fn find_elements<'a>(&'a self, name: &str) -> Vec<&'a Node> {
         let mut out = Vec::new();
         find_elements_node(&self.root, name, &mut out);
         out
     }
 }
-
 fn find_elements_node<'a>(node: &'a Node, name: &str, out: &mut Vec<&'a Node>) {
-    if let Node::Element { name: n, children, .. } = node {
+    if let Node::Element {
+        name: n, children, ..
+    } = node
+    {
         if n == name {
             out.push(node);
         }
@@ -279,8 +277,6 @@ fn find_elements_node<'a>(node: &'a Node, name: &str, out: &mut Vec<&'a Node>) {
         }
     }
 }
-
-/// Removes an attribute from the root element (used for versionCode/versionName).
 pub fn remove_root_attr(doc: &mut Document, name: &str) -> bool {
     if let Node::Element { attrs, .. } = &mut doc.root {
         let before = attrs.len();
@@ -289,17 +285,17 @@ pub fn remove_root_attr(doc: &mut Document, name: &str) -> bool {
     }
     false
 }
-
-/// XPath-ish: /resources/<tag>[@name='<key>' text.
 pub fn pull_value(xml: &str, tag: &str, key: &str) -> Option<String> {
     let doc = parse(xml).ok()?;
     let elements = doc.find_elements(tag);
     for el in elements {
-        if let Node::Element { attrs, children, .. } = el {
+        if let Node::Element {
+            attrs, children, ..
+        } = el
+        {
             let name = attrs.iter().find(|(n, _)| n == "name");
             if let Some((_, v)) = name {
                 if v == key {
-                    // text() content: concatenated text nodes.
                     let mut text = String::new();
                     for c in children {
                         if let Node::Text(t) = c {
@@ -313,8 +309,6 @@ pub fn pull_value(xml: &str, tag: &str, key: &str) -> Option<String> {
     }
     None
 }
-
-/// All attribute values for a given attribute name (any element), for feature flags.
 pub fn all_attr_values(xml: &str, attr: &str) -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(doc) = parse(xml) {
@@ -322,9 +316,11 @@ pub fn all_attr_values(xml: &str, attr: &str) -> Vec<String> {
     }
     out
 }
-
 fn collect_attr_values(node: &Node, attr: &str, out: &mut Vec<String>) {
-    if let Node::Element { attrs, children, .. } = node {
+    if let Node::Element {
+        attrs, children, ..
+    } = node
+    {
         for (n, v) in attrs {
             if n == attr {
                 out.push(v.clone());

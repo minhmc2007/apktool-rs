@@ -1,9 +1,172 @@
-// apktool.yml writer, ported from brut.androlib.meta.* + brut.yaml.YamlWriter.
 use crate::res::decoder::ApkInfoState;
 use std::io::Write;
 use std::path::Path;
 
-fn yaml_escape(s: &str) -> String {
+fn is_int_scalar(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    if b[i] == b'+' || b[i] == b'-' {
+        i += 1;
+        if i >= b.len() {
+            return false;
+        }
+    }
+    let rest = &s[i..];
+    if rest.starts_with("0x") || rest.starts_with("0X") {
+        return rest.len() > 2 && rest[2..].chars().all(|c| c.is_ascii_hexdigit() || c == '_');
+    }
+    if rest.starts_with("0b") || rest.starts_with("0B") {
+        return rest.len() > 2 && rest[2..].chars().all(|c| c == '0' || c == '1' || c == '_');
+    }
+    if rest.starts_with('0')
+        && rest.len() > 1
+        && rest != "0"
+        && rest.chars().all(|c| ('0'..='7').contains(&c) || c == '_')
+    {
+        return true;
+    }
+    if rest.chars().all(|c| c.is_ascii_digit() || c == '_')
+        && rest.chars().any(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    if rest.contains(':') {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() > 1
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit() || c == '_'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_float_scalar(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    if matches!(lower.as_str(), ".inf" | "+.inf" | "-.inf" | ".nan") {
+        return true;
+    }
+    let body = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    if body.contains(':') && body.contains('.') {
+        let parts: Vec<&str> = body.split(':').collect();
+        if parts.iter().all(|p| {
+            !p.is_empty()
+                && p.chars()
+                    .all(|c| c.is_ascii_digit() || c == '_' || c == '.')
+        }) {
+            return true;
+        }
+    }
+    if let Some((mant, exp)) = body.split_once('e').or_else(|| body.split_once('E')) {
+        if !mant.contains('.') {
+            return false;
+        }
+        let exp_ok = !exp.is_empty()
+            && exp
+                .strip_prefix('+')
+                .or_else(|| exp.strip_prefix('-'))
+                .unwrap_or(exp)
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '_');
+        if !exp_ok {
+            return false;
+        }
+        return is_float_scalar_mantissa(mant);
+    }
+    is_float_scalar_mantissa(body)
+}
+
+fn is_float_scalar_mantissa(s: &str) -> bool {
+    if s.matches('.').count() != 1 {
+        return false;
+    }
+    let mut parts = s.split('.');
+    let a = parts.next().unwrap_or("");
+    let b = parts.next().unwrap_or("");
+    let da = a.chars().all(|c| c.is_ascii_digit() || c == '_');
+    let db = b.chars().all(|c| c.is_ascii_digit() || c == '_');
+    da && db
+        && (!a.is_empty() || !b.is_empty())
+        && (a.chars().any(|c| c.is_ascii_digit()) || b.chars().any(|c| c.is_ascii_digit()))
+}
+
+fn looks_like_timestamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 8
+        && b[0..4].iter().all(|c| c.is_ascii_digit())
+        && (b[4] == b'-' || b[4] == b'/' || b[4] == b'.')
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+}
+
+fn is_implicit_non_string(s: &str) -> bool {
+    if s.is_empty() || s == "~" || s.eq_ignore_ascii_case("null") {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "yes" | "no" | "true" | "false" | "on" | "off"
+    ) {
+        return true;
+    }
+    if is_int_scalar(s) || is_float_scalar(s) || looks_like_timestamp(s) {
+        return true;
+    }
+    let Some(first) = s.chars().next() else {
+        return true;
+    };
+    if matches!(
+        first,
+        '-' | '?'
+            | ':'
+            | ','
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '#'
+            | '&'
+            | '*'
+            | '!'
+            | '|'
+            | '>'
+            | '\''
+            | '"'
+            | '%'
+            | '@'
+            | '`'
+    ) {
+        return true;
+    }
+    if s.starts_with(' ') || s.ends_with(' ') || s.starts_with('\t') || s.ends_with('\t') {
+        return true;
+    }
+    if s.contains(": ") || s.contains(" #") || s.ends_with(':') {
+        return true;
+    }
+    if s.chars()
+        .any(|c| (c as u32) < 0x20 || c == '\u{7f}' || (0x80..0xA0).contains(&(c as u32)))
+    {
+        return true;
+    }
+    if matches!(s, "---" | "...") {
+        return true;
+    }
+    false
+}
+
+fn yaml_escape_double(s: &str) -> String {
     let mut out = String::new();
     for ch in s.chars() {
         let c = ch as u32;
@@ -37,188 +200,181 @@ fn yaml_escape(s: &str) -> String {
     out
 }
 
-pub struct YamlWriter {
-    buf: Vec<u8>,
-    indent: usize,
+fn yaml_string(s: &str) -> String {
+    if s.chars()
+        .any(|c| c == '\n' || c == '\r' || c == '\t' || (c as u32) < 0x20)
+    {
+        return format!("\"{}\"", yaml_escape_double(s));
+    }
+    if is_implicit_non_string(s) {
+        let escaped = if s.contains('\'') {
+            s.replace('\'', "''")
+        } else {
+            s.to_string()
+        };
+        return format!("'{}'", escaped);
+    }
+    s.to_string()
 }
 
-impl YamlWriter {
-    fn new() -> YamlWriter {
-        YamlWriter { buf: Vec::new(), indent: 0 }
-    }
-
-    fn indent_str(&self) -> String {
-        " ".repeat(self.indent)
-    }
-
-    fn write_string(&mut self, key: &str, value: Option<&str>) {
-        let val = match value {
-            None => "null".to_string(),
-            Some(v) => yaml_escape(v),
-        };
-        let line = format!("{}: {}\n", yaml_escape(key), val);
-        let prefix = self.indent_str();
-        self.buf.extend_from_slice(prefix.as_bytes());
-        self.buf.extend_from_slice(line.as_bytes());
-    }
-
-    fn write_int(&mut self, key: &str, value: i64) {
-        let line = format!("{}: {}\n", yaml_escape(key), value);
-        let prefix = self.indent_str();
-        self.buf.extend_from_slice(prefix.as_bytes());
-        self.buf.extend_from_slice(line.as_bytes());
-    }
-
-    fn write_bool(&mut self, key: &str, value: bool) {
-        let line = format!("{}: {}\n", yaml_escape(key), if value { "true" } else { "false" });
-        let prefix = self.indent_str();
-        self.buf.extend_from_slice(prefix.as_bytes());
-        self.buf.extend_from_slice(line.as_bytes());
-    }
-
-    fn write_list(&mut self, key: &str, items: &[String]) {
-        let prefix = self.indent_str();
-        self.buf.extend_from_slice(prefix.as_bytes());
-        self.buf.extend_from_slice(format!("{}:\n", yaml_escape(key)).as_bytes());
-        for item in items {
-            self.buf.extend_from_slice(prefix.as_bytes());
-            self.buf.extend_from_slice(format!("- {}\n", item).as_bytes());
-        }
-    }
-
-    fn write_object_header(&mut self, key: &str) {
-        let prefix = self.indent_str();
-        self.buf.extend_from_slice(prefix.as_bytes());
-        self.buf.extend_from_slice(format!("{}:\n", yaml_escape(key)).as_bytes());
-        self.indent += 2;
-    }
-
-    fn end_object(&mut self) {
-        if self.indent >= 2 {
-            self.indent -= 2;
-        }
+fn yaml_opt_string(v: Option<&str>) -> String {
+    match v {
+        None => "null".to_string(),
+        Some(s) => yaml_string(s),
     }
 }
 
 pub struct ApkInfo {
     pub version: String,
     pub apk_file_name: String,
+    pub is_framework_apk: bool,
     pub uses_framework_ids: Vec<u8>,
     pub frame_tag: Option<String>,
-    pub sdk_info: [(bool, String); 3],
-    pub version_code: Option<i32>,
-    pub version_name: Option<String>,
+    pub sdk_info: [Option<String>; 3],
     pub package_id: Option<u8>,
-    pub package_name: Option<String>,
-    pub sparse_entries: bool,
-    pub compact_entries: bool,
-    pub keep_raw_values: bool,
-    pub feature_flags: Vec<(String, bool)>,
+    pub package_original: Option<String>,
+    pub package_renamed: Option<String>,
+    pub version_code: Option<String>,
+    pub version_name: Option<String>,
+    pub shared_library: bool,
+    pub sparse_resources: bool,
+    pub unknown_files: Vec<(String, String)>,
     pub do_not_compress: Vec<String>,
 }
 
 impl ApkInfo {
-    pub fn from_state(state: &ApkInfoState, version: &str, apk_file_name: &str, do_not_compress: Vec<String>) -> ApkInfo {
+    pub fn from_state(
+        state: &ApkInfoState,
+        version: &str,
+        apk_file_name: &str,
+        do_not_compress: Vec<String>,
+        unknown_files: Vec<(String, String)>,
+    ) -> ApkInfo {
         ApkInfo {
             version: version.to_string(),
             apk_file_name: apk_file_name.to_string(),
+            is_framework_apk: state.is_framework_apk,
             uses_framework_ids: state.uses_framework_ids.clone(),
             frame_tag: state.frame_tag.clone(),
             sdk_info: [
-                (state.min_sdk_version.is_some(), state.min_sdk_version.clone().unwrap_or_default()),
-                (state.target_sdk_version.is_some(), state.target_sdk_version.clone().unwrap_or_default()),
-                (state.max_sdk_version.is_some(), state.max_sdk_version.clone().unwrap_or_default()),
+                state.min_sdk_version.clone(),
+                state.target_sdk_version.clone(),
+                state.max_sdk_version.clone(),
             ],
-            version_code: state.version_code,
-            version_name: state.version_name.clone(),
             package_id: state.package_id,
-            package_name: state.package_name.clone(),
-            sparse_entries: state.sparse_entries,
-            compact_entries: state.compact_entries,
-            keep_raw_values: state.keep_raw_values,
-            feature_flags: state.feature_flags.clone(),
+            package_original: state.package_original.clone(),
+            package_renamed: state.package_renamed.clone(),
+            version_code: state.version_code.map(|c| c.to_string()),
+            version_name: state.version_name.clone(),
+            shared_library: state.shared_library,
+            sparse_resources: state.sparse_resources,
+            unknown_files,
             do_not_compress,
         }
     }
 
     pub fn save(&self, out_dir: &Path) -> std::io::Result<()> {
-        let mut w = YamlWriter::new();
-        w.write_string("version", Some(&self.version));
-        w.write_string("apkFileName", Some(&self.apk_file_name));
+        let mut out = String::new();
+        out.push_str("!!brut.androlib.meta.MetaInfo\n");
 
-        if !self.uses_framework_ids.is_empty() {
-            w.write_object_header("usesFramework");
-            let ids: Vec<String> = self.uses_framework_ids.iter().map(|i| i.to_string()).collect();
-            w.write_list("ids", &ids);
-            if let Some(tag) = &self.frame_tag {
-                w.write_string("tag", Some(tag));
+        out.push_str(&format!(
+            "apkFileName: {}\n",
+            yaml_opt_string(Some(&self.apk_file_name))
+        ));
+        out.push_str("compressionType: false\n");
+        if self.do_not_compress.is_empty() {
+            out.push_str("doNotCompress: null\n");
+        } else {
+            out.push_str("doNotCompress:\n");
+            for item in &self.do_not_compress {
+                out.push_str(&format!("- {}\n", yaml_string(item)));
             }
-            w.end_object();
+        }
+        out.push_str(&format!("isFrameworkApk: {}\n", self.is_framework_apk));
+
+        if let Some(original) = self.package_original.as_deref().filter(|s| !s.is_empty()) {
+            out.push_str("packageInfo:\n");
+            let forced = self
+                .package_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "0".to_string());
+            out.push_str(&format!("  forcedPackageId: {}\n", yaml_string(&forced)));
+            let renamed = self
+                .package_renamed
+                .as_deref()
+                .filter(|r| !r.eq_ignore_ascii_case(original));
+            out.push_str(&format!(
+                "  renameManifestPackage: {}\n",
+                yaml_opt_string(renamed)
+            ));
+        } else {
+            out.push_str("packageInfo: null\n");
         }
 
-        let has_sdk = self.sdk_info.iter().any(|(has, _)| *has);
-        if has_sdk {
-            w.write_object_header("sdkInfo");
-            let names = ["minSdkVersion", "targetSdkVersion", "maxSdkVersion"];
-            for (i, (has, value)) in self.sdk_info.iter().enumerate() {
-                if *has {
-                    w.write_string(names[i], Some(value));
+        let sdk_names = ["minSdkVersion", "targetSdkVersion", "maxSdkVersion"];
+        if self.sdk_info.iter().any(|s| s.is_some()) {
+            out.push_str("sdkInfo:\n");
+            for (i, val) in self.sdk_info.iter().enumerate() {
+                if let Some(v) = val {
+                    out.push_str(&format!("  {}: {}\n", sdk_names[i], yaml_string(v)));
                 }
             }
-            w.end_object();
+        } else {
+            out.push_str("sdkInfo: null\n");
         }
 
-        if self.version_code.is_some() || self.version_name.is_some() {
-            w.write_object_header("versionInfo");
-            if let Some(code) = self.version_code {
-                w.write_int("versionCode", code as i64);
+        out.push_str(&format!("sharedLibrary: {}\n", self.shared_library));
+        out.push_str(&format!("sparseResources: {}\n", self.sparse_resources));
+
+        if self.unknown_files.is_empty() {
+            out.push_str("unknownFiles: {}\n");
+        } else {
+            out.push_str("unknownFiles:\n");
+            for (name, value) in &self.unknown_files {
+                out.push_str(&format!(
+                    "  {}: {}\n",
+                    yaml_string(name),
+                    yaml_string(value)
+                ));
             }
-            if let Some(name) = &self.version_name {
-                w.write_string("versionName", Some(name));
-            }
-            w.end_object();
         }
 
-        let has_res = self.package_id.is_some()
-            || self.package_name.is_some()
-            || self.sparse_entries
-            || self.compact_entries
-            || self.keep_raw_values;
-        if has_res {
-            w.write_object_header("resourcesInfo");
-            if let Some(id) = self.package_id {
-                w.write_int("packageId", id as i64);
+        if self.uses_framework_ids.is_empty() {
+            out.push_str("usesFramework: null\n");
+        } else {
+            out.push_str("usesFramework:\n");
+            out.push_str("  ids:\n");
+            for id in &self.uses_framework_ids {
+                out.push_str(&format!("  - {}\n", id));
             }
-            if let Some(name) = &self.package_name {
-                w.write_string("packageName", Some(name));
-            }
-            if self.sparse_entries {
-                w.write_bool("sparseEntries", true);
-            }
-            if self.compact_entries {
-                w.write_bool("compactEntries", true);
-            }
-            if self.keep_raw_values {
-                w.write_bool("keepRawValues", true);
-            }
-            w.end_object();
+            out.push_str(&format!(
+                "  tag: {}\n",
+                yaml_opt_string(self.frame_tag.as_deref())
+            ));
         }
 
-        if !self.feature_flags.is_empty() {
-            w.write_object_header("featureFlags");
-            for (name, value) in &self.feature_flags {
-                w.write_bool(name, *value);
-            }
-            w.end_object();
-        }
+        out.push_str(&format!(
+            "version: {}\n",
+            yaml_opt_string(Some(&self.version))
+        ));
 
-        if !self.do_not_compress.is_empty() {
-            w.write_list("doNotCompress", &self.do_not_compress);
+        if self.version_code.is_none() && self.version_name.is_none() {
+            out.push_str("versionInfo: null\n");
+        } else {
+            out.push_str("versionInfo:\n");
+            out.push_str(&format!(
+                "  versionCode: {}\n",
+                yaml_opt_string(self.version_code.as_deref())
+            ));
+            out.push_str(&format!(
+                "  versionName: {}\n",
+                yaml_opt_string(self.version_name.as_deref())
+            ));
         }
 
         let path = out_dir.join("apktool.yml");
         let mut f = std::fs::File::create(path)?;
-        f.write_all(&w.buf)?;
+        f.write_all(out.as_bytes())?;
         Ok(())
     }
 }

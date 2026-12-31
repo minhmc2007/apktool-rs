@@ -1,28 +1,28 @@
-// Instruction decoding, ported from dexlib2's DexBackedInstruction readers.
 use super::model::*;
-
 fn s8(v: u8) -> i32 {
     v as i8 as i32
 }
 fn s16(v: u16) -> i16 {
     v as i16
 }
-
-/// Decodes all instructions from a code unit stream.
+fn read_i32(insns: &[u16], j: usize) -> Option<i32> {
+    Some(((*insns.get(j)? as u32) | ((*insns.get(j + 1)? as u32) << 16)) as i32)
+}
 pub fn decode_instructions(insns: &[u16]) -> Vec<Insn> {
+    decode_instructions_for_version(insns, 39)
+}
+pub fn decode_instructions_for_version(insns: &[u16], dex_version: u32) -> Vec<Insn> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < insns.len() {
         let unit = insns[i];
-        let opcode_value = if (unit & 0xff) == 0 { unit } else { unit & 0xff };
-        match decode_one(insns, i) {
+        match decode_one(insns, i, dex_version) {
             Some(insn) => {
                 let cu = insn.code_units as usize;
                 i += cu.max(1);
                 out.push(insn);
             }
             None => {
-                // Unknown opcode: 1 code unit (matches Java's UnknownInstruction).
                 let original = unit & 0xff;
                 out.push(Insn {
                     opcode: 0,
@@ -36,23 +36,23 @@ pub fn decode_instructions(insns: &[u16]) -> Vec<Insn> {
     }
     out
 }
-
-fn decode_one(insns: &[u16], i: usize) -> Option<Insn> {
+fn decode_one(insns: &[u16], i: usize, dex_version: u32) -> Option<Insn> {
     let unit = insns[i];
-    let opcode_value = if (unit & 0xff) == 0 { unit } else { unit & 0xff };
-    let op = super::opcodes::opcode_for(opcode_value)?;
-
-    let b1 = ((unit >> 8) & 0xff) as u8; // AA / A|B nibbles / etc.
+    let opcode_value = if (unit & 0xff) == 0 {
+        unit
+    } else {
+        unit & 0xff
+    };
+    let op = super::opcodes::opcode_for_version(opcode_value, dex_version)?;
+    let b1 = ((unit >> 8) & 0xff) as u8;
     let a_nib = (unit >> 12) & 0xf;
     let b_nib = (unit >> 8) & 0xf;
-
     let mk = |data: InsnData, code_units: u32| Insn {
         opcode: opcode_value,
         code_units,
         data,
         original_opcode: None,
     };
-
     use super::opcodes::*;
     Some(match op.format {
         FMT_FORMAT10X => mk(InsnData::Simple, 1),
@@ -67,14 +67,23 @@ fn decode_one(insns: &[u16], i: usize) -> Option<Insn> {
         FMT_FORMAT11N => mk(
             InsnData::RegLit4 {
                 reg: b_nib as u8,
-                literal: if a_nib >= 8 { a_nib as i32 - 16 } else { a_nib as i32 },
+                literal: if a_nib >= 8 {
+                    a_nib as i32 - 16
+                } else {
+                    a_nib as i32
+                },
             },
             1,
         ),
         FMT_FORMAT10T => mk(InsnData::Goto8 { offset: s8(b1) }, 1),
         FMT_FORMAT20T => {
             let bbbb = *insns.get(i + 1)?;
-            mk(InsnData::Goto16 { offset: s16(bbbb) as i32 }, 2)
+            mk(
+                InsnData::Goto16 {
+                    offset: s16(bbbb) as i32,
+                },
+                2,
+            )
         }
         FMT_FORMAT20BC => {
             let bbbb = *insns.get(i + 1)?;
@@ -90,9 +99,14 @@ fn decode_one(insns: &[u16], i: usize) -> Option<Insn> {
         FMT_FORMAT22X | FMT_FORMAT22B => {
             let bbbb = *insns.get(i + 1)?;
             if op.format == FMT_FORMAT22X {
-                mk(InsnData::Reg2Full { a: b1 as u16, b: bbbb }, 2)
+                mk(
+                    InsnData::Reg2Full {
+                        a: b1 as u16,
+                        b: bbbb,
+                    },
+                    2,
+                )
             } else {
-                // 22b: register A, register B, signed literal C (i8 sign-extended).
                 mk(
                     InsnData::Reg2Nib2 {
                         a: b1,
@@ -104,7 +118,6 @@ fn decode_one(insns: &[u16], i: usize) -> Option<Insn> {
             }
         }
         FMT_FORMAT32X => {
-            // Format 32x = 'AA|op BBBB CCCC' = 6 bytes = 3 code units.
             let aaaa = *insns.get(i + 1)?;
             let bbbb = *insns.get(i + 2)?;
             mk(InsnData::Reg2Full { a: aaaa, b: bbbb }, 3)
@@ -112,8 +125,13 @@ fn decode_one(insns: &[u16], i: usize) -> Option<Insn> {
         FMT_FORMAT21S | FMT_FORMAT21IH | FMT_FORMAT21LH => {
             let bbbb = *insns.get(i + 1)?;
             match op.format {
-                FMT_FORMAT21S => mk(InsnData::RegLit16 { a: b1 as u16, b: s16(bbbb) }, 2),
-                // 21ih/21lh: the 16-bit literal is SIGNED; the emitter shifts.
+                FMT_FORMAT21S => mk(
+                    InsnData::RegLit16 {
+                        a: b1 as u16,
+                        b: s16(bbbb),
+                    },
+                    2,
+                ),
                 _ => mk(
                     InsnData::RegLitHigh {
                         reg: b1,
@@ -156,7 +174,13 @@ fn decode_one(insns: &[u16], i: usize) -> Option<Insn> {
                         3,
                     )
                 }
-                _ => mk(InsnData::RegIndex { reg: b1, index: bbbb }, 2),
+                _ => mk(
+                    InsnData::RegIndex {
+                        reg: b1,
+                        index: bbbb,
+                    },
+                    2,
+                ),
             }
         }
         FMT_FORMAT31I => {
@@ -171,13 +195,18 @@ fn decode_one(insns: &[u16], i: usize) -> Option<Insn> {
             )
         }
         FMT_FORMAT51L => {
-            // AA|op BBBB BBBBBBBBBBBBBBBB: 64-bit literal = units i+1..i+4 (little-endian).
             let u1 = *insns.get(i + 1)? as u64;
             let u2 = *insns.get(i + 2)? as u64;
             let u3 = *insns.get(i + 3)? as u64;
             let u4 = *insns.get(i + 4)? as u64;
             let lit = (u1 | (u2 << 16) | (u3 << 32) | (u4 << 48)) as i64;
-            mk(InsnData::RegLit64 { reg: b1, literal: lit }, 5)
+            mk(
+                InsnData::RegLit64 {
+                    reg: b1,
+                    literal: lit,
+                },
+                5,
+            )
         }
         FMT_FORMAT23X => {
             let u2 = *insns.get(i + 1)?;
@@ -224,7 +253,8 @@ fn decode_one(insns: &[u16], i: usize) -> Option<Insn> {
             )
         }
         FMT_FORMAT30T => {
-            let off = (((*insns.get(i + 2)? as u32) << 16) | (*insns.get(i + 1)? as u32) & 0xffff) as i32;
+            let off =
+                (((*insns.get(i + 2)? as u32) << 16) | (*insns.get(i + 1)? as u32) & 0xffff) as i32;
             mk(InsnData::Goto32 { offset: off }, 3)
         }
         FMT_FORMAT35C | FMT_FORMAT35MI | FMT_FORMAT35MS => {
@@ -250,7 +280,14 @@ fn decode_one(insns: &[u16], i: usize) -> Option<Insn> {
         FMT_FORMAT3RC | FMT_FORMAT3RMI | FMT_FORMAT3RMS => {
             let index = *insns.get(i + 1)?;
             let start = *insns.get(i + 2)?;
-            mk(InsnData::InvokeRange { count: b1 as u16, start, index }, 3)
+            mk(
+                InsnData::InvokeRange {
+                    count: b1 as u16,
+                    start,
+                    index,
+                },
+                3,
+            )
         }
         FMT_FORMAT45CC => {
             let index = *insns.get(i + 1)?;
@@ -289,69 +326,64 @@ fn decode_one(insns: &[u16], i: usize) -> Option<Insn> {
             )
         }
         FMT_PACKEDSWITCHPAYLOAD => {
-            // 0x0100 ident, size, first_key (i32), targets (i32 * size)
             let size = *insns.get(i + 1)? as usize;
-            if i + 2 + 2 + 2 * size > insns.len() {
+            let total_units = 4usize.checked_add(size.checked_mul(2)?)?;
+            if i.checked_add(total_units)? > insns.len() {
                 return None;
             }
-            let read_i32 = |j: usize| -> i32 {
-                ((insns[j] as u32) | ((insns[j + 1] as u32) << 16)) as i32
-            };
-            let first_key = read_i32(i + 2);
+            let first_key = read_i32(insns, i + 2)?;
             let mut targets = Vec::with_capacity(size);
             for k in 0..size {
-                targets.push(read_i32(i + 4 + 2 * k));
+                targets.push(read_i32(insns, i + 4 + 2 * k)?);
             }
             mk(
                 InsnData::PackedSwitchPayload { first_key, targets },
-                (4 + 2 * size) as u32,
+                total_units as u32,
             )
         }
         FMT_SPARSESWITCHPAYLOAD => {
             let size = *insns.get(i + 1)? as usize;
-            if i + 2 + 4 * size > insns.len() {
+            let total_units = 2usize.checked_add(size.checked_mul(4)?)?;
+            if i.checked_add(total_units)? > insns.len() {
                 return None;
             }
-            let read_i32 = |j: usize| -> i32 {
-                ((insns[j] as u32) | ((insns[j + 1] as u32) << 16)) as i32
-            };
             let mut keys = Vec::with_capacity(size);
             for k in 0..size {
-                keys.push(read_i32(i + 2 + 2 * k));
+                keys.push(read_i32(insns, i + 2 + 2 * k)?);
             }
             let mut targets = Vec::with_capacity(size);
             for k in 0..size {
-                targets.push(read_i32(i + 2 + 2 * size + 2 * k));
+                targets.push(read_i32(insns, i + 2 + 2 * size + 2 * k)?);
             }
-            mk(InsnData::SparseSwitchPayload { keys, targets }, (2 + 4 * size) as u32)
+            mk(
+                InsnData::SparseSwitchPayload { keys, targets },
+                total_units as u32,
+            )
         }
         FMT_ARRAYPAYLOAD => {
             let element_width = *insns.get(i + 1)?;
-            let size = ((*insns.get(i + 3)? as u32) << 16) | *insns.get(i + 2)? as u32;
-            let total_units = (size * element_width as u32 + 1) / 2;
-            if i + 4 + total_units as usize > insns.len() {
+            let size = ((*insns.get(i + 3)? as u64) << 16) | *insns.get(i + 2)? as u64;
+            let byte_count = size.checked_mul(element_width as u64)?;
+            let total_units = usize::try_from((byte_count + 1) / 2).ok()?;
+            if i.checked_add(4)?.checked_add(total_units)? > insns.len() {
                 return None;
             }
-            let mut elements = Vec::with_capacity((size * element_width as u32) as usize);
-            for j in 0..total_units as usize {
+            let byte_count = usize::try_from(byte_count).ok()?;
+            let mut elements = Vec::with_capacity(byte_count);
+            for j in 0..total_units {
                 let u = insns[i + 4 + j];
                 elements.push((u & 0xff) as u8);
                 elements.push(((u >> 8) & 0xff) as u8);
             }
-            elements.truncate((size * element_width as u32) as usize);
+            elements.truncate(byte_count);
             mk(
-                InsnData::ArrayPayload { element_width, elements },
-                4 + total_units as u32,
+                InsnData::ArrayPayload {
+                    element_width,
+                    elements,
+                },
+                u32::try_from(4 + total_units).ok()?,
             )
         }
         _ => return None,
     })
-}
-
-/// 22b literal decoding (register A, register B, literal C).
-pub fn insn_22b(insns: &[u16], i: usize) -> Option<(u8, u8, i8)> {
-    let unit = insns[i];
-    let a = ((unit >> 8) & 0xff) as u8;
-    let u2 = *insns.get(i + 1)?;
-    Some((a, (u2 & 0xff) as u8, ((u2 >> 8) & 0xff) as i8))
 }

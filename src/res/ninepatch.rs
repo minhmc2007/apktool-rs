@@ -1,9 +1,22 @@
-// ResNinePatchStreamDecoder port: converts an embedded (compiled) 9-patch PNG
-// back to a source 9-patch PNG with a 1-pixel border.
 use crate::cursor::Cursor;
-
-const COLOR_TICK: u8 = 0x00; // black (Java 0xFF000000: opaque black)
-
+const COLOR_TICK: u8 = 0x00;
+const TIE_DOWN: [u8; 51] = [
+    22, 26, 36, 38, 46, 52, 54, 56, 70, 74, 84, 86, 88, 90, 92, 94, 104, 108, 110, 114, 118, 130,
+    138, 142, 144, 150, 152, 154, 156, 158, 166, 168, 172, 174, 176, 184, 188, 194, 196, 200, 206,
+    214, 218, 222, 230, 232, 236, 242, 248, 250, 254,
+];
+fn unpremultiply(c: u8, a: u8) -> u8 {
+    let av = a as u32;
+    let premult = (c as u32 * av + 127) / 255;
+    let numer = premult * 255;
+    let tie_down = av % 2 == 0 && numer % av == av / 2 && TIE_DOWN.binary_search(&a).is_ok();
+    let v = if tie_down {
+        (numer + av / 2 - 1) / av
+    } else {
+        (numer + av / 2) / av
+    };
+    v.min(255) as u8
+}
 struct NinePatchData {
     padding_left: i32,
     padding_right: i32,
@@ -12,20 +25,15 @@ struct NinePatchData {
     x_divs: Vec<i32>,
     y_divs: Vec<i32>,
 }
-
 struct LayoutBounds {
     left: i32,
     right: i32,
     top: i32,
     bottom: i32,
 }
-
-/// Returns the re-encoded PNG with the 9-patch border drawn, or None when the
-/// data has no npTc chunk (a plain PNG).
 pub fn decode_nine_patch(data: &[u8]) -> Option<Vec<u8>> {
     let np = find_nine_patch_data(data)?;
     let lb = find_layout_bounds(data);
-
     let decoder = png::Decoder::new(std::io::Cursor::new(data));
     let mut reader = decoder.read_info().ok()?;
     let raw_info = reader.info().clone();
@@ -34,15 +42,12 @@ pub fn decode_nine_patch(data: &[u8]) -> Option<Vec<u8>> {
     let w = info.width as usize;
     let h = info.height as usize;
     let channels = info.color_type.samples();
-
-    // Indexed palette (PLTE + optional tRNS).
     let palette: Option<Vec<[u8; 4]>> = if info.color_type == png::ColorType::Indexed {
         match (&raw_info.palette, &raw_info.trns) {
             (Some(plte), trns) => {
                 let trns = trns.clone().unwrap_or_default();
                 Some(
-                    plte
-                        .chunks(3)
+                    plte.chunks(3)
                         .enumerate()
                         .map(|(i, c)| {
                             let a = trns.get(i).copied().unwrap_or(255);
@@ -56,12 +61,9 @@ pub fn decode_nine_patch(data: &[u8]) -> Option<Vec<u8>> {
     } else {
         None
     };
-
-    // Destination image (w+2) x (h+2), RGBA.
     let dw = w + 2;
     let dh = h + 2;
     let mut dst = vec![0u8; dw * dh * 4];
-    // Copy source pixels.
     for y in 0..h {
         for x in 0..w {
             let sp = (y * w + x) * channels;
@@ -79,18 +81,39 @@ pub fn decode_nine_patch(data: &[u8]) -> Option<Vec<u8>> {
                     }
                 }
             };
-            dst[dp] = r;
-            dst[dp + 1] = g;
-            dst[dp + 2] = b;
-            dst[dp + 3] = a;
+            let direct_copy = info.color_type == png::ColorType::GrayscaleAlpha;
+            if direct_copy {
+                dst[dp] = r;
+                dst[dp + 1] = g;
+                dst[dp + 2] = b;
+                dst[dp + 3] = a;
+            } else if a == 0 {
+                dst[dp] = 0;
+                dst[dp + 1] = 0;
+                dst[dp + 2] = 0;
+                dst[dp + 3] = 0;
+            } else {
+                dst[dp] = unpremultiply(r, a);
+                dst[dp + 1] = unpremultiply(g, a);
+                dst[dp + 2] = unpremultiply(b, a);
+                dst[dp + 3] = a;
+            }
         }
     }
-
-    // Draw the padding lines.
-    draw_h_line(&mut dst, dw, h + 1, np.padding_left + 1, w as i32 - np.padding_right);
-    draw_v_line(&mut dst, dw, w + 1, np.padding_top + 1, h as i32 - np.padding_bottom);
-
-    // Draw the stretch divs.
+    draw_h_line(
+        &mut dst,
+        dw,
+        h + 1,
+        np.padding_left + 1,
+        w as i32 - np.padding_right,
+    );
+    draw_v_line(
+        &mut dst,
+        dw,
+        w + 1,
+        np.padding_top + 1,
+        h as i32 - np.padding_bottom,
+    );
     if np.x_divs.is_empty() {
         draw_h_line(&mut dst, dw, 0, 1, w as i32);
     } else {
@@ -109,8 +132,6 @@ pub fn decode_nine_patch(data: &[u8]) -> Option<Vec<u8>> {
             i += 2;
         }
     }
-
-    // Optical bounds.
     if let Some(lb) = lb {
         let (left, right, top, bottom) = (lb.left, lb.right, lb.top, lb.bottom);
         let red = [0xFF, 0x00, 0x00, 0xFF];
@@ -139,42 +160,118 @@ pub fn decode_nine_patch(data: &[u8]) -> Option<Vec<u8>> {
             }
         }
     }
-
-    // Encode.
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, dw as u32, dh as u32);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().ok()?;
-        writer.write_image_data(&dst).ok()?;
+    encode_png_rgba(dw, dh, &dst)
+}
+#[link(name = "z")]
+extern "C" {
+    fn compressBound(source_len: std::os::raw::c_ulong) -> std::os::raw::c_ulong;
+    fn compress2(
+        dest: *mut u8,
+        dest_len: *mut std::os::raw::c_ulong,
+        source: *const u8,
+        source_len: std::os::raw::c_ulong,
+        level: std::os::raw::c_int,
+    ) -> std::os::raw::c_int;
+}
+fn zlib_compress_level4(data: &[u8]) -> Option<Vec<u8>> {
+    unsafe {
+        let bound = compressBound(data.len() as std::os::raw::c_ulong) as usize;
+        let mut out = vec![0u8; bound];
+        let mut out_len = bound as std::os::raw::c_ulong;
+        let rc = compress2(
+            out.as_mut_ptr(),
+            &mut out_len,
+            data.as_ptr(),
+            data.len() as std::os::raw::c_ulong,
+            4,
+        );
+        if rc != 0 {
+            return None;
+        }
+        out.truncate(out_len as usize);
+        Some(out)
     }
+}
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_input = Vec::with_capacity(4 + data.len());
+    crc_input.extend_from_slice(kind);
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+}
+fn encode_png_rgba(w: usize, h: usize, rgba: &[u8]) -> Option<Vec<u8>> {
+    let row_bytes = w * 4;
+    let mut raw = Vec::with_capacity(h * (row_bytes + 1));
+    for y in 0..h {
+        raw.push(0);
+        raw.extend_from_slice(&rgba[y * row_bytes..(y + 1) * row_bytes]);
+    }
+    let compressed = zlib_compress_level4(&raw)?;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    write_png_chunk(&mut out, b"IHDR", &ihdr);
+    write_png_chunk(&mut out, b"IDAT", &compressed);
+    write_png_chunk(&mut out, b"IEND", &[]);
     Some(out)
 }
-
 fn set_pixel(dst: &mut [u8], dw: usize, x: usize, y: usize, rgba: [u8; 4]) {
-    let dp = (y * dw + x) * 4;
-    if dp + 3 < dst.len() {
-        dst[dp..dp + 4].copy_from_slice(&rgba);
+    let Some(dp) = y
+        .checked_mul(dw)
+        .and_then(|v| v.checked_add(x))
+        .and_then(|v| v.checked_mul(4))
+    else {
+        return;
+    };
+    let Some(end) = dp.checked_add(4) else {
+        return;
+    };
+    if let Some(pixel) = dst.get_mut(dp..end) {
+        pixel.copy_from_slice(&rgba);
     }
 }
-
 fn draw_h_line(dst: &mut [u8], dw: usize, y: usize, x1: i32, x2: i32) {
     let mut x = x1.max(0);
     while x <= x2 {
-        set_pixel(dst, dw, x as usize, y, [COLOR_TICK, COLOR_TICK, COLOR_TICK, 255]);
+        set_pixel(
+            dst,
+            dw,
+            x as usize,
+            y,
+            [COLOR_TICK, COLOR_TICK, COLOR_TICK, 255],
+        );
         x += 1;
     }
 }
-
 fn draw_v_line(dst: &mut [u8], dw: usize, x: usize, y1: i32, y2: i32) {
     let mut y = y1.max(0);
     while y <= y2 {
-        set_pixel(dst, dw, x, y as usize, [COLOR_TICK, COLOR_TICK, COLOR_TICK, 255]);
+        set_pixel(
+            dst,
+            dw,
+            x,
+            y as usize,
+            [COLOR_TICK, COLOR_TICK, COLOR_TICK, 255],
+        );
         y += 1;
     }
 }
-
 fn be_u32(c: &mut Cursor) -> Option<u32> {
     let mut b = [0u8; 4];
     for i in 0..4 {
@@ -182,44 +279,29 @@ fn be_u32(c: &mut Cursor) -> Option<u32> {
     }
     Some(u32::from_be_bytes(b))
 }
-
 fn find_nine_patch_data(data: &[u8]) -> Option<NinePatchData> {
-    // Chunk walk is big-endian (PNG chunk format).
     let mut c = Cursor::new(data);
     let _ = c.skip(8);
     loop {
         let size = be_u32(&mut c)?;
         let magic = be_u32(&mut c)?;
         if magic == 0x6E705463 {
-            // 'npTc'
-            return Some(read_nine_patch_chunk(&mut c, size as usize));
+            return Some(read_nine_patch_chunk(&mut c));
         }
-        // Skip the chunk data and CRC.
-        if c.skip((size + 4) as usize).is_err() {
-            return None;
-        }
+        let _ = c.skip((size as usize).saturating_add(4));
     }
 }
-
-/// res_png_9patch chunk layout (big-endian):
-/// wasDeserialized u8, numXDivs u8, numYDivs u8, numColors u8 [8 bytes with padding],
-/// xDivs offset, yDivs offset, padding offset, colors offset...
-/// Layout per NinePatchData.read in apktool: reads ints after the 4 bytes.
-fn read_nine_patch_chunk(c: &mut Cursor, _size: usize) -> NinePatchData {
-    // Chunk (big-endian): wasDeserialized, numXDivs, numYDivs, numColors,
-    // xDivsOffset, yDivsOffset, padding(4), colorsOffset, xDivs[], yDivs[].
+fn read_nine_patch_chunk(c: &mut Cursor) -> NinePatchData {
     let _was_deserialized = c.read_u8().unwrap_or(0);
     let num_x_divs = c.read_u8().unwrap_or(0) as usize;
     let num_y_divs = c.read_u8().unwrap_or(0) as usize;
     let _num_colors = c.read_u8().unwrap_or(0);
-    let _ = c.skip(8); // xDivsOffset, yDivsOffset
-
+    let _ = c.skip(8);
     let padding_left = be_i32(c);
     let padding_right = be_i32(c);
     let padding_top = be_i32(c);
     let padding_bottom = be_i32(c);
-    let _ = c.skip(4); // colorsOffset
-
+    let _ = c.skip(4);
     let mut x_divs = Vec::with_capacity(num_x_divs);
     for _ in 0..num_x_divs {
         x_divs.push(be_i32(c));
@@ -228,7 +310,6 @@ fn read_nine_patch_chunk(c: &mut Cursor, _size: usize) -> NinePatchData {
     for _ in 0..num_y_divs {
         y_divs.push(be_i32(c));
     }
-
     NinePatchData {
         padding_left,
         padding_right,
@@ -238,7 +319,6 @@ fn read_nine_patch_chunk(c: &mut Cursor, _size: usize) -> NinePatchData {
         y_divs,
     }
 }
-
 fn be_i32(c: &mut Cursor) -> i32 {
     let mut b = [0u8; 4];
     for i in 0..4 {
@@ -246,7 +326,6 @@ fn be_i32(c: &mut Cursor) -> i32 {
     }
     i32::from_be_bytes(b)
 }
-
 fn le_i32(c: &mut Cursor) -> i32 {
     let mut b = [0u8; 4];
     for i in 0..4 {
@@ -254,7 +333,6 @@ fn le_i32(c: &mut Cursor) -> i32 {
     }
     i32::from_le_bytes(b)
 }
-
 fn find_layout_bounds(data: &[u8]) -> Option<LayoutBounds> {
     let mut c = Cursor::new(data);
     let _ = c.skip(8);
@@ -262,15 +340,17 @@ fn find_layout_bounds(data: &[u8]) -> Option<LayoutBounds> {
         let size = be_u32(&mut c)?;
         let magic = be_u32(&mut c)?;
         if magic == 0x6E704C62 {
-            // 'npLb' — values are little-endian (Integer.reverseBytes of a BE read).
             let left = le_i32(&mut c);
             let top = le_i32(&mut c);
             let right = le_i32(&mut c);
             let bottom = le_i32(&mut c);
-            return Some(LayoutBounds { left, right, top, bottom });
+            return Some(LayoutBounds {
+                left,
+                right,
+                top,
+                bottom,
+            });
         }
-        if c.skip((size + 4) as usize).is_err() {
-            return None;
-        }
+        let _ = c.skip((size as usize).saturating_add(4));
     }
 }

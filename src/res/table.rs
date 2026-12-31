@@ -1,31 +1,20 @@
-// Resource table model, ported from brut.androlib.res.table.*.
 use crate::res::stringpool::Text;
 use crate::res::values::{AttrKind, ResValue, Symbol};
 use std::collections::{BTreeMap, HashMap, HashSet};
-
 pub fn res_id_of(pkg: u8, type_id: u8, entry: u32) -> u32 {
     ((pkg as u32) << 24) | ((type_id as u32) << 16) | (entry & 0xFFFF)
 }
-
 pub fn pkg_of(id: u32) -> u8 {
     ((id >> 24) & 0xFF) as u8
 }
-
 pub fn type_of(id: u32) -> u8 {
     ((id >> 16) & 0xFF) as u8
 }
-
 pub fn entry_of(id: u32) -> u32 {
     id & 0xFFFF
 }
-
 pub const SYS_PACKAGE_ID: u8 = 0x01;
 pub const APP_PACKAGE_ID: u8 = 0x7F;
-
-// ---------------------------------------------------------------------------
-// ResConfig
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 pub struct ResConfig {
     pub mcc: u32,
@@ -56,7 +45,6 @@ pub struct ResConfig {
     pub qualifiers: String,
     pub is_invalid: bool,
 }
-
 impl ResConfig {
     pub fn default_config() -> ResConfig {
         ResConfig {
@@ -89,7 +77,6 @@ impl ResConfig {
             is_invalid: false,
         }
     }
-
     pub fn compute_qualifiers(&self) -> (String, bool) {
         let mut sb = String::new();
         let mut invalid = false;
@@ -134,7 +121,10 @@ impl ResConfig {
             2 => sb.push_str("-feminine"),
             3 => sb.push_str("-masculine"),
             _ => {
-                sb.push_str(&format!("-grammaticalGender={}", self.grammatical_inflection & 0x03));
+                sb.push_str(&format!(
+                    "-grammaticalGender={}",
+                    self.grammatical_inflection & 0x03
+                ));
                 invalid = true;
             }
         }
@@ -310,7 +300,6 @@ impl ResConfig {
             sb.push_str(&format!("-v{}", self.sdk_version));
         }
         if let Some(unknown) = &self.unknown {
-            // Java Arrays.hashCode
             let mut h: i32 = 1;
             for b in unknown {
                 h = 31i32.wrapping_mul(h).wrapping_add(*b as i8 as i32);
@@ -321,32 +310,22 @@ impl ResConfig {
         (sb, invalid)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Table model
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 pub struct ResTypeSpec {
     pub type_id: u8,
     pub name: String,
 }
-
 impl ResTypeSpec {
     pub fn is_bag_type(&self) -> bool {
-        matches!(self.name.as_str(), "array" | "attr" | "^attr-private" | "plurals" | "style")
-    }
-
-    pub fn is_value_type_name(&self) -> bool {
         matches!(
             self.name.as_str(),
-            "anim" | "animator" | "array" | "attr" | "^attr-private" | "bool" | "color" | "dimen" | "drawable"
-                | "font" | "fraction" | "id" | "integer" | "interpolator" | "layout" | "menu" | "mipmap"
-                | "navigation" | "plurals" | "raw" | "string" | "style" | "transition" | "xml"
+            "array" | "attr" | "^attr-private" | "plurals" | "style"
         )
     }
+    pub fn is_value_type_name(&self) -> bool {
+        is_valid_type_name(&self.name)
+    }
 }
-
 #[derive(Debug, Clone)]
 pub struct ResEntrySpec {
     pub res_id: u32,
@@ -354,19 +333,37 @@ pub struct ResEntrySpec {
     pub id: u32,
     pub name: String,
 }
-
 pub const DUMMY_PREFIX: &str = "APKTOOL_DUMMY_";
 pub const RENAMED_PREFIX: &str = "APKTOOL_RENAMED_";
-
 fn is_valid_type_name(name: &str) -> bool {
     matches!(
         name,
-        "anim" | "animator" | "array" | "attr" | "^attr-private" | "bool" | "color" | "dimen" | "drawable" | "font"
-            | "fraction" | "id" | "integer" | "interpolator" | "layout" | "menu" | "mipmap" | "navigation" | "plurals"
-            | "raw" | "string" | "style" | "transition" | "xml"
+        "anim"
+            | "animator"
+            | "array"
+            | "attr"
+            | "^attr-private"
+            | "bool"
+            | "color"
+            | "dimen"
+            | "drawable"
+            | "font"
+            | "fraction"
+            | "id"
+            | "integer"
+            | "interpolator"
+            | "layout"
+            | "menu"
+            | "mipmap"
+            | "navigation"
+            | "plurals"
+            | "raw"
+            | "string"
+            | "style"
+            | "transition"
+            | "xml"
     )
 }
-
 fn is_valid_entry_name(name: &str) -> bool {
     let mut chars = name.chars();
     let first = match chars.next() {
@@ -383,7 +380,6 @@ fn is_valid_entry_name(name: &str) -> bool {
     }
     true
 }
-
 #[derive(Debug, Clone)]
 pub struct ResEntry {
     pub res_id: u32,
@@ -392,23 +388,20 @@ pub struct ResEntry {
     pub qualifiers: String,
     pub value: ResValue,
 }
-
-/// One package within a package group (base or sub-package).
 pub struct ResPackage {
     pub group_index: usize,
     pub index: usize,
     pub type_specs: BTreeMap<u8, ResTypeSpec>,
-    /// (type_id, qualifiers) -> ()
     pub types: HashMap<(u8, String), ()>,
     pub entry_specs: HashMap<u32, ResEntrySpec>,
-    /// (res_id, qualifiers) -> entry
+    pub entry_spec_order: Vec<u32>,
+    pub synthesized: HashSet<u32>,
     pub entries: HashMap<(u32, String), ResEntry>,
     pub name_registry: HashSet<String>,
     pub aliases: HashMap<u32, u32>,
     pub overlayables: Vec<ResOverlayable>,
     pub overlayable_names: HashMap<String, usize>,
 }
-
 impl ResPackage {
     pub fn new(group_index: usize, index: usize) -> ResPackage {
         ResPackage {
@@ -417,6 +410,8 @@ impl ResPackage {
             type_specs: BTreeMap::new(),
             types: HashMap::new(),
             entry_specs: HashMap::new(),
+            entry_spec_order: Vec::new(),
+            synthesized: HashSet::new(),
             entries: HashMap::new(),
             name_registry: HashSet::new(),
             aliases: HashMap::new(),
@@ -424,11 +419,15 @@ impl ResPackage {
             overlayable_names: HashMap::new(),
         }
     }
-
-    fn resolve_alias(&self, res_id: u32) -> u32 {
+    pub(crate) fn resolve_alias(&self, res_id: u32) -> u32 {
         *self.aliases.get(&res_id).unwrap_or(&res_id)
     }
-
+    pub fn add_type(&mut self, type_id: u8, qualifiers: &str) {
+        self.types.insert((type_id, qualifiers.to_string()), ());
+    }
+    pub fn has_type_spec(&self, type_id: u8) -> bool {
+        self.type_specs.contains_key(&type_id)
+    }
     pub fn add_type_spec(&mut self, type_id: u8, type_name: &str) -> Result<(), String> {
         if self.type_specs.contains_key(&type_id) {
             return Err(format!(
@@ -441,20 +440,17 @@ impl ResPackage {
         } else {
             format!("invalid{:02X}", type_id)
         };
-        self.type_specs.insert(type_id, ResTypeSpec { type_id, name });
+        self.type_specs
+            .insert(type_id, ResTypeSpec { type_id, name });
         Ok(())
     }
-
-    pub fn add_type(&mut self, type_id: u8, qualifiers: &str) {
-        self.types.entry((type_id, qualifiers.to_string())).or_insert(());
-    }
-
-    pub fn has_type_spec(&self, type_id: u8) -> bool {
-        self.type_specs.contains_key(&type_id)
-    }
-
-    /// Adds an entry spec; renames to the obfuscated-marker name on conflicts.
-    pub fn add_entry_spec(&mut self, group_id: u8, type_id: u8, entry_id: u32, name: &str) -> Result<(), String> {
+    pub fn add_entry_spec(
+        &mut self,
+        group_id: u8,
+        type_id: u8,
+        entry_id: u32,
+        name: &str,
+    ) -> Result<(), String> {
         let res_id = res_id_of(group_id, type_id, entry_id);
         let res_id = self.resolve_alias(res_id);
         if self.entry_specs.contains_key(&res_id) {
@@ -462,10 +458,18 @@ impl ResPackage {
         }
         let type_name = match self.type_specs.get(&type_of(res_id)) {
             Some(ts) => ts.name.clone(),
-            None => return Err(format!("Missing type spec: typeId=0x{:02x}", type_of(res_id))),
+            None => {
+                return Err(format!(
+                    "Missing type spec: typeId=0x{:02x}",
+                    type_of(res_id)
+                ))
+            }
         };
         let mut name = name.to_string();
-        if self.name_registry.contains(&format!("{}/{}", type_name, name)) {
+        if self
+            .name_registry
+            .contains(&format!("{}/{}", type_name, name))
+        {
             name = String::new();
         }
         let name = if is_valid_entry_name(&name) {
@@ -479,21 +483,25 @@ impl ResPackage {
             id: entry_of(res_id),
             name,
         };
-        self.name_registry.insert(format!("{}/{}", type_name, &spec.name));
+        self.name_registry
+            .insert(format!("{}/{}", type_name, &spec.name));
         self.entry_specs.insert(res_id, spec);
+        self.entry_spec_order.push(res_id);
         Ok(())
     }
-
     pub fn has_entry_spec(&self, type_id: u8, entry_id: u32, group_id: u8) -> bool {
         let res_id = self.resolve_alias(res_id_of(group_id, type_id, entry_id));
         self.entry_specs.contains_key(&res_id)
     }
-
-    pub fn get_entry_spec(&self, group_id: u8, type_id: u8, entry_id: u32) -> Option<&ResEntrySpec> {
+    pub fn get_entry_spec(
+        &self,
+        group_id: u8,
+        type_id: u8,
+        entry_id: u32,
+    ) -> Option<&ResEntrySpec> {
         let res_id = self.resolve_alias(res_id_of(group_id, type_id, entry_id));
         self.entry_specs.get(&res_id)
     }
-
     pub fn add_entry(
         &mut self,
         group_id: u8,
@@ -505,12 +513,16 @@ impl ResPackage {
         let res_id = self.resolve_alias(res_id_of(group_id, type_id, entry_id));
         let key = (res_id, qualifiers.to_string());
         if self.entries.contains_key(&key) {
-            return Err(format!("Repeated entry: resId=0x{:08x}, config={}", res_id, qualifiers));
+            return Err(format!(
+                "Repeated entry: resId=0x{:08x}, config={}",
+                res_id, qualifiers
+            ));
         }
         if !self.entry_specs.contains_key(&res_id) {
             return Err(format!("Missing entry spec: resId=0x{:08x}", res_id));
         }
-        self.types.entry((type_of(res_id), qualifiers.to_string())).or_insert(());
+        self.types
+            .insert((type_of(res_id), qualifiers.to_string()), ());
         self.entries.insert(
             key,
             ResEntry {
@@ -523,34 +535,37 @@ impl ResPackage {
         );
         Ok(())
     }
-
-    pub fn get_entry(&self, group_id: u8, type_id: u8, entry_id: u32, qualifiers: &str) -> Option<&ResEntry> {
+    pub fn get_entry(
+        &self,
+        group_id: u8,
+        type_id: u8,
+        entry_id: u32,
+        qualifiers: &str,
+    ) -> Option<&ResEntry> {
         let res_id = self.resolve_alias(res_id_of(group_id, type_id, entry_id));
         self.entries.get(&(res_id, qualifiers.to_string()))
     }
-
     pub fn list_entries(&self) -> Vec<&ResEntry> {
         self.entries.values().collect()
     }
-
     pub fn list_entry_specs(&self) -> Vec<&ResEntrySpec> {
-        self.entry_specs.values().collect()
+        self.entry_spec_order
+            .iter()
+            .filter_map(|id| self.entry_specs.get(id))
+            .collect()
     }
 }
-
 #[derive(Debug, Clone)]
 pub struct ResOverlayable {
     pub name: String,
     pub actor: String,
     pub policies: Vec<(u32, Vec<u32>)>,
 }
-
 pub struct ResPackageGroup {
     pub id: u8,
     pub name: String,
     pub packages: Vec<ResPackage>,
 }
-
 impl ResPackageGroup {
     fn new(id: u8, name: String) -> ResPackageGroup {
         ResPackageGroup {
@@ -559,15 +574,12 @@ impl ResPackageGroup {
             packages: vec![ResPackage::new(0, 0)],
         }
     }
-
     pub fn base(&self) -> &ResPackage {
         &self.packages[0]
     }
-
     pub fn base_mut(&mut self) -> &mut ResPackage {
         &mut self.packages[0]
     }
-
     pub fn get_entry_spec(&self, type_id: u8, entry_id: u32) -> Option<&ResEntrySpec> {
         for pkg in &self.packages {
             if let Some(spec) = pkg.get_entry_spec(self.id, type_id, entry_id) {
@@ -576,7 +588,6 @@ impl ResPackageGroup {
         }
         None
     }
-
     fn get_entry(&self, type_id: u8, entry_id: u32, qualifiers: &str) -> Option<&ResEntry> {
         for pkg in &self.packages {
             if let Some(entry) = pkg.get_entry(self.id, type_id, entry_id, qualifiers) {
@@ -585,11 +596,11 @@ impl ResPackageGroup {
         }
         None
     }
-
     pub fn has_entry_spec(&self, type_id: u8, entry_id: u32) -> bool {
-        self.packages.iter().any(|p| p.has_entry_spec(type_id, entry_id, self.id))
+        self.packages
+            .iter()
+            .any(|p| p.has_entry_spec(type_id, entry_id, self.id))
     }
-
     pub fn list_entry_specs(&self) -> Vec<&ResEntrySpec> {
         let mut out = Vec::new();
         for pkg in &self.packages {
@@ -597,7 +608,6 @@ impl ResPackageGroup {
         }
         out
     }
-
     pub fn list_entries(&self) -> Vec<&ResEntry> {
         let mut out = Vec::new();
         for pkg in &self.packages {
@@ -606,7 +616,6 @@ impl ResPackageGroup {
         out
     }
 }
-
 pub struct ResTable {
     pub package_groups: Vec<ResPackageGroup>,
     pub lib_package_ids: Vec<u8>,
@@ -616,8 +625,9 @@ pub struct ResTable {
     pub main_group: Option<usize>,
     pub has_sparse: bool,
     pub has_compact: bool,
+    pub sparse_resources: bool,
+    pub shared_library: bool,
 }
-
 impl ResTable {
     pub fn new() -> ResTable {
         ResTable {
@@ -629,54 +639,58 @@ impl ResTable {
             main_group: None,
             has_sparse: false,
             has_compact: false,
+            sparse_resources: false,
+            shared_library: false,
         }
     }
-
-    pub fn add_package_group(&mut self, id: u8, name: String, main_loaded: bool) -> Result<usize, String> {
+    pub fn add_package_group(
+        &mut self,
+        id: u8,
+        name: String,
+        main_loaded: bool,
+    ) -> Result<usize, String> {
         if self.package_groups.iter().any(|g| g.id == id) {
-            return Err(format!("Repeated package group: id=0x{:02x}, name={}", id, name));
+            return Err(format!(
+                "Repeated package group: id=0x{:02x}, name={}",
+                id, name
+            ));
         }
         let mut id = id;
         if id == 0 && main_loaded {
-            let mut nid = self.dynamic_ref_table.iter().find(|(_, n)| *n == name).map(|(i, _)| *i);
-            if nid.is_none() {
-                loop {
+            id = match self
+                .dynamic_ref_table
+                .iter()
+                .find(|(_, n)| *n == name)
+                .map(|(i, _)| *i)
+            {
+                Some(existing) => existing,
+                None => loop {
                     let candidate = self.next_package_id;
-                    self.next_package_id += 1;
+                    self.next_package_id = self.next_package_id.wrapping_add(1);
                     if !self.dynamic_ref_table.iter().any(|(i, _)| *i == candidate) {
-                        nid = Some(candidate);
-                        break;
+                        break candidate;
                     }
-                }
-            }
-            id = nid.unwrap();
+                },
+            };
         }
         self.package_groups.push(ResPackageGroup::new(id, name));
         Ok(self.package_groups.len() - 1)
     }
-
     pub fn get_package_group_index(&self, id: u8) -> Option<usize> {
         self.package_groups.iter().position(|g| g.id == id)
     }
-
     pub fn main_package_group(&self) -> Option<&ResPackageGroup> {
         self.main_group.map(|i| &self.package_groups[i])
     }
-
     pub fn main_package(&self) -> Option<&ResPackage> {
         self.main_package_group().map(|g| g.base())
     }
-
     pub fn main_package_mut(&mut self) -> Option<&mut ResPackage> {
         let i = self.main_group?;
         Some(self.package_groups[i].base_mut())
     }
-
     pub fn add_dynamic_ref_package(&mut self, id: u8, name: &str) {
-        if let Some((_, existing)) = self.dynamic_ref_table.iter().find(|(i, _)| *i == id) {
-            if existing != name {
-                return;
-            }
+        if self.dynamic_ref_table.iter().any(|(i, _)| *i == id) {
             return;
         }
         if self.dynamic_ref_table.iter().any(|(_, n)| n == name) {
@@ -684,47 +698,17 @@ impl ResTable {
         }
         self.dynamic_ref_table.push((id, name.to_string()));
     }
-
-    /// ResTable.resolve: spec lookup by res id.
     pub fn resolve_spec(&self, res_id: u32) -> Option<&ResEntrySpec> {
         let g = self.get_package_group_index(pkg_of(res_id))?;
         self.package_groups[g].get_entry_spec(type_of(res_id), entry_of(res_id))
     }
-
-    /// ResTable.resolveEntry: default-config entry lookup by res id.
     pub fn resolve_entry(&self, res_id: u32) -> Option<&ResEntry> {
         let g = self.get_package_group_index(pkg_of(res_id))?;
         self.package_groups[g].get_entry(type_of(res_id), entry_of(res_id), "")
     }
-
     pub fn resolve_package_group_index(&self, id: u8) -> Option<usize> {
         self.get_package_group_index(id)
     }
-}
-
-// ---------------------------------------------------------------------------
-// Attribute metadata accessors (for value formatting)
-// ---------------------------------------------------------------------------
-
-/// A resolved attribute entry's data, cloned for formatting.
-pub enum AttrMeta {
-    /// The referenced entry's value is an attribute with symbols.
-    Attribute {
-        kind: AttrKind,
-        attr_type: u32,
-        min: i32,
-        max: i32,
-        l10n: u32,
-        symbols: Vec<Symbol>,
-    },
-    /// The referenced entry's value is a plain (non-attribute) value.
-    NotAttribute,
-}
-
-/// The default attribute: ResAttribute.DEFAULT.
-pub const ATTR_TYPE_ANY: u32 = 0x0000FFFF;
-
-impl ResTable {
     pub fn attr_meta_for(&self, res_id: u32) -> Option<AttrMeta> {
         let entry = self.resolve_entry(res_id)?;
         match &entry.value {
@@ -739,17 +723,10 @@ impl ResTable {
             _ => Some(AttrMeta::NotAttribute),
         }
     }
-
-    /// Mutable access to an attr bag's type bits (for addValueType).
     pub fn add_value_type_to_attr(&mut self, res_id: u32, value_type: u8) {
-        let g = match self.get_package_group_index(pkg_of(res_id)) {
-            Some(g) => g,
-            None => return,
+        let Some(g) = self.get_package_group_index(pkg_of(res_id)) else {
+            return;
         };
-        let id = self.package_groups[g].id;
-        let type_id = type_of(res_id);
-        let entry_id = entry_of(res_id);
-        // Walk packages like ResPackageGroup.getEntry.
         let group = &mut self.package_groups[g];
         let alias = *group.base().aliases.get(&res_id).unwrap_or(&res_id);
         let key = (alias, String::new());
@@ -761,8 +738,18 @@ impl ResTable {
                 return;
             }
         }
-        let _ = (id, type_id, entry_id);
     }
 }
-
+pub enum AttrMeta {
+    Attribute {
+        kind: AttrKind,
+        attr_type: u32,
+        min: i32,
+        max: i32,
+        l10n: u32,
+        symbols: Vec<Symbol>,
+    },
+    NotAttribute,
+}
+pub const ATTR_TYPE_ANY: u32 = 0x0000FFFF;
 pub type TextValue = Text;

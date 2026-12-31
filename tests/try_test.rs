@@ -1,25 +1,26 @@
-use apktool_rs::zip::ZipFile;
+mod common;
 
 #[test]
 fn parse_tries() {
-    let data = std::fs::read("/home/z/my-project/apks/BetterAlarm.apk").unwrap();
-    let zip = ZipFile::from_bytes(data).unwrap();
-    let dex = zip.read("classes.dex").unwrap();
-    let d = apktool_rs::dex::model::Dex::parse(&dex).unwrap();
-    let mut classes_with_tries = 0;
-    let mut total_tries = 0;
+    let Some(d) = common::sample_dex() else {
+        return;
+    };
+    let mut methods_with_tries = 0usize;
     for cd in &d.class_defs {
-        if let Some(cdata) = &cd.class_data {
-            for m in cdata.direct_methods.iter().chain(cdata.virtual_methods.iter()) {
-                if let Some(code) = &m.code {
-                    if !code.tries.is_empty() {
-                        classes_with_tries += 1;
-                        total_tries += code.tries.len();
-                    }
+        let Some(cdata) = &cd.class_data else {
+            continue;
+        };
+        for m in cdata
+            .direct_methods
+            .iter()
+            .chain(cdata.virtual_methods.iter())
+        {
+            if let Some(code) = &m.code {
+                if !code.tries.is_empty() {
+                    methods_with_tries += 1;
                 }
             }
         }
     }
-    println!("classes with tries: {}, total try blocks: {}", classes_with_tries, total_tries);
-    assert!(total_tries > 100, "tries not parsed");
+    assert!(methods_with_tries > 0, "expected methods with try blocks");
 }

@@ -1,28 +1,41 @@
-use apktool_rs::dex::format::decode_instructions;
-use apktool_rs::dex::model::Dex;
-use apktool_rs::zip::ZipFile;
+mod common;
+
+use apktool_rs::dex::format::decode_instructions_for_version;
+use apktool_rs::dex::opcodes::opcode_for_version;
 
 #[test]
-fn debug_unicode_tables() {
-    let data = std::fs::read("/home/z/my-project/apks/ConnectBot.apk").unwrap();
-    let zip = ZipFile::from_bytes(data).unwrap();
-    let dex_data = zip.read("classes.dex").unwrap();
-    let d = Dex::parse(&dex_data).unwrap();
+fn decode_instructions() {
+    let Some(d) = common::sample_dex() else {
+        return;
+    };
+    let mut methods = 0usize;
+    let mut total_insns = 0usize;
     for cd in &d.class_defs {
-        if d.type_str(cd.class) != "Lcom/google/re2j/UnicodeTables;" { continue; }
-        let cdata = cd.class_data.as_ref().unwrap();
-        for m in cdata.direct_methods.iter().chain(cdata.virtual_methods.iter()) {
-            let code = m.code.as_ref().unwrap();
-            if code.insns.len() < 500 { continue; }
-            let insns = decode_instructions(&code.insns);
-            let mut addr = 0u32;
+        let Some(cdata) = &cd.class_data else {
+            continue;
+        };
+        for m in cdata
+            .direct_methods
+            .iter()
+            .chain(cdata.virtual_methods.iter())
+        {
+            let Some(code) = &m.code else {
+                continue;
+            };
+            let insns = decode_instructions_for_version(&code.insns, d.dex_version);
+            assert_eq!(
+                insns.iter().map(|i| i.code_units as usize).sum::<usize>(),
+                code.insns.len()
+            );
             for insn in &insns {
-                let name = apktool_rs::dex::opcodes::opcode_for(insn.opcode).map(|o| o.name).unwrap_or("?");
-                if addr >= 2680 && addr <= 2760 {
-                    println!("addr {} {} units {}", addr, name, insn.code_units);
+                if insn.opcode != 0 {
+                    assert!(opcode_for_version(insn.opcode, d.dex_version).is_some());
                 }
-                addr += insn.code_units;
             }
+            methods += 1;
+            total_insns += insns.len();
         }
     }
+    assert!(methods > 0, "expected methods with code");
+    assert!(total_insns > 0, "expected decoded instructions");
 }

@@ -1,10 +1,7 @@
-// BinaryResourceParser ported from brut.androlib.res.decoder.BinaryResourceParser.
 use crate::cursor::Cursor;
 use crate::res::stringpool::StringPool;
 use crate::res::table::*;
 use crate::res::values::*;
-
-// Chunk types.
 pub const RES_NULL_TYPE: u16 = 0x0000;
 pub const RES_STRING_POOL_TYPE: u16 = 0x0001;
 pub const RES_TABLE_TYPE: u16 = 0x0002;
@@ -16,17 +13,12 @@ pub const RES_TABLE_LIBRARY_TYPE: u16 = 0x0203;
 pub const RES_TABLE_OVERLAYABLE_TYPE: u16 = 0x0204;
 pub const RES_TABLE_OVERLAYABLE_POLICY_TYPE: u16 = 0x0205;
 pub const RES_TABLE_STAGED_ALIAS_TYPE: u16 = 0x0206;
-
 const NO_ENTRY: u32 = 0xFFFFFFFF;
 const NO_ENTRY_OFFSET16: u32 = 0xFFFF;
-
 const TYPE_FLAG_SPARSE: u32 = 0x01;
 const TYPE_FLAG_OFFSET16: u32 = 0x02;
-
 const ENTRY_FLAG_COMPLEX: u32 = 0x0001;
 const ENTRY_FLAG_COMPACT: u32 = 0x0008;
-
-/// Chunk navigation matching ResChunkPullParser semantics.
 pub struct ChunkParser<'a> {
     c: Cursor<'a>,
     limit: u64,
@@ -36,7 +28,6 @@ pub struct ChunkParser<'a> {
     chunk_size: usize,
     has_chunk: bool,
 }
-
 impl<'a> ChunkParser<'a> {
     pub fn new(data: &'a [u8], limit: u64) -> ChunkParser<'a> {
         ChunkParser {
@@ -49,90 +40,75 @@ impl<'a> ChunkParser<'a> {
             has_chunk: false,
         }
     }
-
     pub fn stream(&mut self) -> &mut Cursor<'a> {
         &mut self.c
     }
-
     pub fn read_u8(&mut self) -> Result<u8, String> {
         self.c.read_u8().map_err(|e| e.to_string())
     }
-
     pub fn read_u16(&mut self) -> Result<u16, String> {
         self.c.read_u16().map_err(|e| e.to_string())
     }
-
     pub fn read_u32(&mut self) -> Result<u32, String> {
         self.c.read_u32().map_err(|e| e.to_string())
     }
-
     pub fn read_i32(&mut self) -> Result<i32, String> {
         self.c.read_i32().map_err(|e| e.to_string())
     }
-
     pub fn read_utf16(&mut self, chars: usize) -> Result<String, String> {
         self.c.read_utf16(chars).map_err(|e| e.to_string())
     }
-
     pub fn skip(&mut self, n: usize) -> Result<(), String> {
         self.c.skip(n)
     }
-
     pub fn jump_to(&mut self, pos: u64) {
         self.c.jump_to(pos)
     }
-
     pub fn position(&self) -> u64 {
         self.c.position()
     }
-
     pub fn chunk_start(&self) -> u64 {
         self.chunk_start
     }
-
     pub fn chunk_type(&self) -> u16 {
         self.chunk_type
     }
-
     pub fn chunk_size(&self) -> usize {
         self.chunk_size
     }
-
     pub fn header_size(&self) -> usize {
         self.header_size
     }
-
     pub fn chunk_end(&self) -> u64 {
         self.chunk_start + self.chunk_size as u64
     }
-
     pub fn data_size(&self) -> usize {
         self.chunk_size - self.header_size
     }
-
     pub fn has_chunk(&self) -> bool {
         self.has_chunk
     }
-
-    /// Returns true when a chunk is available.
     pub fn next(&mut self) -> bool {
-        if !self.has_chunk && self.c.position() == 0 {
-            // First call.
-        } else if self.has_chunk {
-            // Skip the rest of the current chunk.
+        if self.has_chunk {
             self.c.jump_to(self.chunk_end());
             self.has_chunk = false;
         }
-        if self.c.position() >= self.limit {
-            return false;
-        }
-        if self.c.available() < 8 {
+        if self.c.position() >= self.limit || self.c.available() < 8 {
             return false;
         }
         self.chunk_start = self.c.position();
-        let t = self.c.read_u16().unwrap();
-        let hs = self.c.read_u16().unwrap() as usize;
-        let sz = self.c.read_u32().unwrap() as usize;
+        let t = match self.c.read_u16() {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let hs = match self.c.read_u16() {
+            Ok(v) => v as usize,
+            Err(_) => return false,
+        };
+        let sz = match self.c.read_u32() {
+            Ok(v) => v as usize,
+            Err(_) => return false,
+        };
         if hs < 8 || sz < hs {
             return false;
         }
@@ -142,8 +118,6 @@ impl<'a> ChunkParser<'a> {
         self.has_chunk = true;
         true
     }
-
-    /// Skips to the end of the current chunk.
     pub fn skip_chunk(&mut self) {
         if self.has_chunk {
             self.c.jump_to(self.chunk_end());
@@ -151,7 +125,10 @@ impl<'a> ChunkParser<'a> {
         }
     }
 }
-
+pub struct ArscFlags {
+    pub sparse: bool,
+    pub compact: bool,
+}
 pub struct ArscParser {
     pub table: ResTable,
     keep_broken: bool,
@@ -161,12 +138,6 @@ pub struct ArscParser {
     has_sparse: bool,
     has_compact: bool,
 }
-
-pub struct ArscFlags {
-    pub sparse: bool,
-    pub compact: bool,
-}
-
 impl ArscParser {
     pub fn new(keep_broken: bool, allow_dummy_specs: bool) -> ArscParser {
         ArscParser {
@@ -179,11 +150,9 @@ impl ArscParser {
             has_compact: false,
         }
     }
-
     pub fn parse(&mut self, data: &[u8]) -> Result<(), String> {
         self.missing_entry_specs.clear();
         self.invalid_configs.clear();
-
         let mut parser = ChunkParser::new(data, data.len() as u64);
         if !parser.next() {
             return Err("Input file is empty.".to_string());
@@ -191,24 +160,17 @@ impl ArscParser {
         if parser.chunk_type() != RES_TABLE_TYPE {
             return Err("Unexpected chunk (expected: RES_TABLE_TYPE)".to_string());
         }
-
-        let package_count = parser.stream().read_u32().map_err(|e| e.to_string())?;
-        self.parse_table(&mut parser, package_count, data)?;
-
+        parser.stream().read_u32().map_err(|e| e.to_string())?;
+        self.parse_table(&mut parser, data)?;
         Ok(())
     }
-
-    fn parse_table(&mut self, parser: &mut ChunkParser, package_count: u32, data: &[u8]) -> Result<(), String> {
+    fn parse_table(&mut self, parser: &mut ChunkParser, data: &[u8]) -> Result<(), String> {
         self.skip_unread_header(parser);
-
         let mut value_pool: Option<StringPool> = None;
         let mut type_pool: Option<StringPool> = None;
         let mut key_pool: Option<StringPool> = None;
-        let mut package_count_seen = 0u32;
-
         let limit = parser.chunk_end();
         let mut sub = ChunkParser::new(data, limit);
-        // Continue reading from the same position.
         sub.stream().jump_to(parser.position());
         while sub.next() {
             match sub.chunk_type() {
@@ -216,8 +178,8 @@ impl ArscParser {
                     let cs = sub.chunk_start();
                     let hs = sub.header_size();
                     let sz = sub.chunk_size();
-                    let pool = StringPool::parse(sub.stream(), cs, hs, sz)
-                        .map_err(|e| e.to_string())?;
+                    let pool =
+                        StringPool::parse(sub.stream(), cs, hs, sz).map_err(|e| e.to_string())?;
                     if value_pool.is_none() {
                         value_pool = Some(pool);
                     } else if type_pool.is_none() {
@@ -232,21 +194,16 @@ impl ArscParser {
                     let tp = type_pool.take();
                     let kp = key_pool.take();
                     self.parse_package(&mut sub, data, value_pool.as_ref(), tp, kp)?;
-                    package_count_seen += 1;
                 }
                 _ => {
                     sub.skip_chunk();
                 }
             }
         }
-        if package_count_seen != package_count {
-            // Java logs a warning.
-        }
         self.table.has_sparse = self.has_sparse;
         self.table.has_compact = self.has_compact;
         Ok(())
     }
-
     fn parse_package(
         &mut self,
         parser: &mut ChunkParser,
@@ -256,37 +213,34 @@ impl ArscParser {
         key_pool: Option<StringPool>,
     ) -> Result<(), String> {
         let pkg_header_size = parser.header_size();
-        let id = parser.read_u32()? as u8;
+        let mut id = parser.read_u32()? as u8;
+        if id == 0 {
+            self.table.shared_library = true;
+            id = 2;
+        }
         let name = parser.read_utf16(128)?;
-        parser.skip(16)?; // typeStrings, lastPublicType, keyStrings, lastPublicKey
-
+        parser.skip(16)?;
         let type_id_offset = if pkg_header_size >= 288 {
             parser.read_u32()? as i32
         } else {
             0
         };
-
         self.skip_unread_header(parser);
-
         let main_loaded = self.table.main_group.is_some();
-        let group_index;
-        let group_exists = self.table.get_package_group_index(id).is_some();
-        if group_exists {
-            // Add a sub-package to the existing group.
-            let gi = self.table.get_package_group_index(id).unwrap();
+        let group_index = if let Some(gi) = self.table.get_package_group_index(id) {
             let group = &mut self.table.package_groups[gi];
-            group.packages.push(ResPackage::new(gi, group.packages.len()));
-            group_index = (gi, group.packages.len() - 1);
+            let package_index = group.packages.len();
+            group.packages.push(ResPackage::new(gi, package_index));
+            (gi, package_index)
         } else {
-            let gi = self.table.add_package_group(id, name.clone(), main_loaded)?;
-            group_index = (gi, 0);
-        }
-
+            let gi = self
+                .table
+                .add_package_group(id, name.clone(), main_loaded)?;
+            (gi, 0)
+        };
         let limit = parser.chunk_end();
         let mut sub = ChunkParser::new(data, limit);
         sub.stream().jump_to(parser.position());
-
-        // Local state for this package.
         let mut type_pool = type_pool;
         let mut value_pool_owned: Option<StringPool> = None;
         let mut key_pool = key_pool;
@@ -294,43 +248,45 @@ impl ArscParser {
         let mut invalid_configs: Vec<String> = Vec::new();
         let mut has_sparse = false;
         let mut has_compact = false;
-
+        let mut spec_streak = 0usize;
+        let mut multiple_type_specs = false;
         while sub.next() {
+            if sub.chunk_type() != RES_TABLE_TYPE_SPEC_TYPE {
+                spec_streak = 0;
+            }
             match sub.chunk_type() {
                 RES_STRING_POOL_TYPE => {
                     let cs = sub.chunk_start();
                     let hs = sub.header_size();
                     let sz = sub.chunk_size();
-                    let pool = StringPool::parse(sub.stream(), cs, hs, sz)
-                        .map_err(|e| e.to_string())?;
+                    let pool =
+                        StringPool::parse(sub.stream(), cs, hs, sz).map_err(|e| e.to_string())?;
                     if value_pool_owned.is_none() && value_pool.is_none() {
                         value_pool_owned = Some(pool);
                     } else if type_pool.is_none() {
-                        if std::env::var("APKTOOL_DEBUG").is_ok() {
-                            eprintln!("type pool: s0={:?} s1={:?} s2={:?} dbg={:?}", pool.get_string(0), pool.get_string(1), pool.get_string(2), pool.debug_state());
-                        }
                         type_pool = Some(pool);
                     } else if key_pool.is_none() {
-                        if std::env::var("APKTOOL_DEBUG").is_ok() {
-                            eprintln!("key pool: s0={:?} s1={:?} s2={:?}", pool.get_string(0), pool.get_string(1), pool.get_string(2));
-                        }
                         key_pool = Some(pool);
                     } else {
                         sub.skip_chunk();
                     }
                 }
                 RES_TABLE_TYPE_SPEC_TYPE => {
+                    spec_streak += 1;
+                    if spec_streak >= 2 {
+                        multiple_type_specs = true;
+                    }
                     let tp = type_pool.as_ref().ok_or("Missing type string pool.")?;
                     let id = sub.read_u8()? as u8;
                     sub.skip(3)?;
                     let entry_count = sub.read_u32()? as usize;
                     self.skip_unread_header(&mut sub);
-                    sub.skip(entry_count * 4)?;
+                    sub.skip(entry_count.saturating_mul(4))?;
                     let type_name = tp.get_string(id as i64 - 1).unwrap_or_default();
                     let (gi, pi) = group_index;
                     let group = &mut self.table.package_groups[gi];
                     let pkg = &mut group.packages[pi];
-                    pkg.add_type_spec(id, &type_name).map_err(|e| e)?;
+                    pkg.add_type_spec(id, &type_name)?;
                 }
                 RES_TABLE_TYPE_TYPE => {
                     let vp_ref: Option<&StringPool> = match (&value_pool, &value_pool_owned) {
@@ -340,7 +296,6 @@ impl ArscParser {
                     };
                     self.parse_type(
                         &mut sub,
-                        data,
                         group_index,
                         vp_ref,
                         type_pool.as_ref(),
@@ -359,7 +314,8 @@ impl ArscParser {
                         let package_id = sub.read_u32()? as u8;
                         let package_name = sub.read_utf16(128)?;
                         if package_id != 0 && !package_name.is_empty() {
-                            self.table.add_dynamic_ref_package(package_id, &package_name);
+                            self.table
+                                .add_dynamic_ref_package(package_id, &package_name);
                         }
                     }
                 }
@@ -385,8 +341,6 @@ impl ArscParser {
                 }
             }
         }
-
-        // injectDummyEntrySpecs
         if self.allow_dummy_specs {
             let (gi, pi) = group_index;
             let group = &mut self.table.package_groups[gi];
@@ -401,14 +355,25 @@ impl ArscParser {
                 let value = if type_name == "id" {
                     ResValue::CustomId
                 } else if type_name == "string" {
-                    ResValue::Str { text: crate::res::stringpool::Text::Raw(String::new()) }
-                } else if matches!(type_name.as_str(), "array" | "attr" | "^attr-private" | "plurals" | "style") {
+                    ResValue::Str {
+                        text: crate::res::stringpool::Text::Raw(String::new()),
+                    }
+                } else if matches!(
+                    type_name.as_str(),
+                    "array" | "attr" | "^attr-private" | "plurals" | "style"
+                ) {
                     match BagValue::parse(&type_name, group_id, 0, &[]) {
                         Some(b) => ResValue::Bag(b),
-                        None => ResValue::Primitive { vtype: TYPE_NULL, data: DATA_NULL_UNDEFINED },
+                        None => ResValue::Primitive {
+                            vtype: TYPE_NULL,
+                            data: DATA_NULL_UNDEFINED,
+                        },
                     }
                 } else {
-                    ResValue::Primitive { vtype: TYPE_NULL, data: DATA_NULL_UNDEFINED }
+                    ResValue::Primitive {
+                        vtype: TYPE_NULL,
+                        data: DATA_NULL_UNDEFINED,
+                    }
                 };
                 let entry_id = entry_of(res_id);
                 let name = format!("{}0x{:08x}", DUMMY_PREFIX, res_id);
@@ -416,17 +381,17 @@ impl ArscParser {
                 let _ = pkg.add_entry(group_id, type_id, entry_id, "", value);
             }
         }
-
         self.has_sparse |= has_sparse;
         self.has_compact |= has_compact;
+        if multiple_type_specs {
+            self.table.sparse_resources = true;
+        }
         Ok(())
     }
-
     #[allow(clippy::too_many_arguments)]
     fn parse_type(
         &mut self,
         parser: &mut ChunkParser,
-        _data: &[u8],
         group_index: (usize, usize),
         value_pool: Option<&StringPool>,
         type_pool: Option<&StringPool>,
@@ -439,7 +404,6 @@ impl ArscParser {
     ) -> Result<(), String> {
         let tp = type_pool.ok_or("Missing type string pool.")?;
         let kp = key_pool.ok_or("Missing key string pool")?;
-
         let c = parser.stream();
         let id = ((c.read_u8().map_err(|e| e.to_string())? as i32 - type_id_offset) & 0xFF) as u8;
         let flags = c.read_u8().map_err(|e| e.to_string())? as u32;
@@ -447,41 +411,31 @@ impl ArscParser {
         let entry_count = c.read_u32().map_err(|e| e.to_string())? as usize;
         let entries_start = c.read_u32().map_err(|e| e.to_string())? as i64;
         let config = parse_config(c).map_err(|e| e.to_string())?;
-
         self.skip_unread_header(parser);
-
         let (gi, pi) = group_index;
         let group = &mut self.table.package_groups[gi];
         let group_id = group.id;
         let pkg = &mut group.packages[pi];
-
-        // #3311 - Some older apps have no TYPE_SPEC chunks, but still define TYPE chunks.
         if !pkg.type_specs.contains_key(&id) {
             let type_name = tp.get_string(id as i64 - 1).unwrap_or_default();
             pkg.add_type_spec(id, &type_name)?;
         }
-        let type_name = pkg.type_specs.get(&id).unwrap().name.clone();
-
+        let type_name = match pkg.type_specs.get(&id) {
+            Some(spec) => spec.name.clone(),
+            None => return Err(format!("Missing type spec: typeId=0x{:02x}", id)),
+        };
         let is_invalid = config.is_invalid || invalid_configs.contains(&config.qualifiers);
         if config.is_invalid {
             invalid_configs.push(config.qualifiers.clone());
         }
-
         let add_entries = !is_invalid || self.keep_broken;
-        if is_invalid && self.keep_broken {
-            // Java logs.
-        }
-
         let is_offset16 = (flags & TYPE_FLAG_OFFSET16) != 0;
         let is_sparse = (flags & TYPE_FLAG_SPARSE) != 0;
         if is_sparse {
             *has_sparse = true;
         }
-
-        let mut qualifiers = config.qualifiers.clone();
-
-        // Pre-sort entries by offset.
-        let mut entry_offsets: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+        let qualifiers = config.qualifiers.clone();
+        let mut entry_offsets: Vec<(u32, u32)> = Vec::with_capacity(entry_count.min(1024));
         for i in 0..entry_count {
             let (index, offset) = if is_sparse {
                 let index = parser.read_u16()? as u32;
@@ -491,90 +445,80 @@ impl ArscParser {
                 let index = i as u32;
                 if is_offset16 {
                     let offset = parser.read_u16()? as u32;
-                    let offset = if offset == NO_ENTRY_OFFSET16 { NO_ENTRY } else { offset * 4 };
+                    let offset = if offset == NO_ENTRY_OFFSET16 {
+                        NO_ENTRY
+                    } else {
+                        offset * 4
+                    };
                     (index, offset)
                 } else {
                     let offset = parser.read_u32()?;
                     (index, offset)
                 }
             };
-            entry_offsets.entry(offset).or_default().push(index);
+            entry_offsets.push((index, offset));
         }
-
-        // Exclude NO_ENTRY indexes.
-        if let Some(indexes) = entry_offsets.get(&NO_ENTRY) {
-            let indexes = indexes.clone();
-            if add_entries {
-                for index in &indexes {
-                    if !pkg.has_entry_spec(id, *index, group_id) {
-                        missing_specs.push(res_id_of(group_id, id, *index));
-                    }
-                }
-            }
-            entry_offsets.remove(&NO_ENTRY);
-        }
-
         let chunk_start = parser.chunk_start() as i64;
         let chunk_end = parser.chunk_end() as i64;
-        for (offset, indexes) in entry_offsets {
+        for (index, offset) in entry_offsets {
+            if offset == NO_ENTRY {
+                if add_entries && !pkg.has_entry_spec(id, index, group_id) {
+                    missing_specs.push(res_id_of(group_id, id, index));
+                }
+                continue;
+            }
             let entry_start = chunk_start + entries_start + offset as i64;
-
-            // As seen in some recent APKs - more entries than fit in the chunk.
             if entry_start >= chunk_end {
                 break;
             }
-
             parser.jump_to(entry_start as u64);
-
             let entry = parse_entry(parser.stream(), value_pool, &type_name, group_id)?;
-            let (key, value) = match entry {
+            let (key, value, is_compact) = match entry {
                 Some(kv) => kv,
                 None => {
-                    if add_entries {
-                        for index in &indexes {
-                            if !pkg.has_entry_spec(id, *index, group_id) {
-                                missing_specs.push(res_id_of(group_id, id, *index));
-                            }
-                        }
+                    if add_entries && !pkg.has_entry_spec(id, index, group_id) {
+                        missing_specs.push(res_id_of(group_id, id, index));
                     }
                     continue;
                 }
             };
-            let _ = &value;
-
+            if is_compact {
+                *has_compact = true;
+            }
             if add_entries {
-                for index in &indexes {
-                    let res_id = res_id_of(group_id, id, *index);
-                    if pkg.entries.contains_key(&(res_id, qualifiers.clone())) {
-                        continue;
-                    }
-                    if !pkg.has_entry_spec(id, *index, group_id) {
+                let res_id = res_id_of(group_id, id, index);
+                if !pkg.entries.contains_key(&(res_id, qualifiers.clone())) {
+                    if !pkg.has_entry_spec(id, index, group_id) {
                         let name = kp.get_string(key as i64).unwrap_or_default();
-                        pkg.add_entry_spec(group_id, id, *index, &name)?;
+                        pkg.add_entry_spec(group_id, id, index, &name)?;
                         missing_specs.retain(|&r| r != res_id);
                     }
                     pkg.add_type(id, &qualifiers);
                     let v = match &value {
                         Some(v) => v.clone(),
-                        None => ResValue::Primitive { vtype: TYPE_NULL, data: DATA_NULL_UNDEFINED },
+                        None => ResValue::Primitive {
+                            vtype: TYPE_NULL,
+                            data: DATA_NULL_UNDEFINED,
+                        },
                     };
-                    pkg.add_entry(group_id, id, *index, &qualifiers, v)?;
+                    pkg.add_entry(group_id, id, index, &qualifiers, v)?;
                 }
             }
         }
-        let _ = &mut qualifiers;
         Ok(())
     }
-
-    fn parse_overlayable(&mut self, parser: &mut ChunkParser, data: &[u8], group_index: (usize, usize)) -> Result<(), String> {
+    fn parse_overlayable(
+        &mut self,
+        parser: &mut ChunkParser,
+        data: &[u8],
+        group_index: (usize, usize),
+    ) -> Result<(), String> {
         let name = parser.read_utf16(256)?;
         let actor = parser.read_utf16(256)?;
         self.skip_unread_header(parser);
-
         if name.is_empty() {
             return Ok(());
         }
-
         let (gi, pi) = group_index;
         let group = &mut self.table.package_groups[gi];
         let pkg = &mut group.packages[pi];
@@ -591,11 +535,10 @@ impl ArscParser {
                 idx
             }
         };
-
         let limit = parser.chunk_end();
-        let mut sub = ChunkParser::new(&data, limit);
+        let mut sub = ChunkParser::new(data, limit);
         sub.stream().jump_to(parser.position());
-        let mut _policies: Vec<(u32, Vec<u32>)> = Vec::new();
+        let mut policies: Vec<(u32, Vec<u32>)> = Vec::new();
         while sub.next() {
             if sub.chunk_type() != RES_TABLE_OVERLAYABLE_POLICY_TYPE {
                 sub.skip_chunk();
@@ -604,20 +547,18 @@ impl ArscParser {
             let flags = sub.read_u32()?;
             let entry_count = sub.read_u32()? as usize;
             self.skip_unread_header(&mut sub);
-            let mut entries = Vec::with_capacity(entry_count);
+            let mut entries = Vec::with_capacity(entry_count.min(1024));
             for _ in 0..entry_count {
                 entries.push(sub.read_u32()?);
             }
-            _policies.push((flags, entries));
+            policies.push((flags, entries));
         }
         let group = &mut self.table.package_groups[gi];
         let pkg = &mut group.packages[pi];
-        pkg.overlayables[overlayable_index].policies = _policies;
+        pkg.overlayables[overlayable_index].policies = policies;
         Ok(())
     }
-
     fn skip_unread_header(&self, parser: &mut ChunkParser) {
-        // Some apps lie about the reported size of their chunk header.
         let cs = parser.chunk_start();
         let pos = parser.position();
         let hs = parser.header_size();
@@ -628,37 +569,30 @@ impl ArscParser {
         }
     }
 }
-
-/// parseConfig port.
 fn parse_config(c: &mut Cursor) -> Result<ResConfig, String> {
     let start = c.position();
     let size = c.read_u32().map_err(|_| "eof".to_string())?;
     if size < 8 {
         return Err("Config size < 8".to_string());
     }
-
     let mcc = c.read_u16().map_err(|_| "eof")? as u32;
     let mnc = c.read_u16().map_err(|_| "eof")? as u32;
-
     let mut language = String::new();
     let mut region = String::new();
     if size >= 12 {
         language = unpack_language_or_region(c.read_bytes(2).map_err(|_| "eof")?, b'a');
         region = unpack_language_or_region(c.read_bytes(2).map_err(|_| "eof")?, b'0');
     }
-
     let mut orientation = 0;
     let mut touchscreen = 0;
     if size >= 14 {
         orientation = c.read_u8().map_err(|_| "eof")? as u32;
         touchscreen = c.read_u8().map_err(|_| "eof")? as u32;
     }
-
     let mut density = 0;
     if size >= 16 {
         density = c.read_u16().map_err(|_| "eof")? as u32;
     }
-
     let mut keyboard = 0;
     let mut navigation = 0;
     let mut input_flags = 0;
@@ -669,7 +603,6 @@ fn parse_config(c: &mut Cursor) -> Result<ResConfig, String> {
         input_flags = c.read_u8().map_err(|_| "eof")? as u32;
         grammatical_inflection = c.read_u8().map_err(|_| "eof")? as u32;
     }
-
     let mut screen_width = 0;
     let mut screen_height = 0;
     let mut sdk_version = 0;
@@ -680,7 +613,6 @@ fn parse_config(c: &mut Cursor) -> Result<ResConfig, String> {
         sdk_version = c.read_u16().map_err(|_| "eof")? as u32;
         minor_version = c.read_u16().map_err(|_| "eof")? as u32;
     }
-
     let mut screen_layout = 0;
     let mut ui_mode = 0;
     let mut smallest_screen_width_dp = 0;
@@ -689,21 +621,18 @@ fn parse_config(c: &mut Cursor) -> Result<ResConfig, String> {
         ui_mode = c.read_u8().map_err(|_| "eof")? as u32;
         smallest_screen_width_dp = c.read_u16().map_err(|_| "eof")? as u32;
     }
-
     let mut screen_width_dp = 0;
     let mut screen_height_dp = 0;
     if size >= 36 {
         screen_width_dp = c.read_u16().map_err(|_| "eof")? as u32;
         screen_height_dp = c.read_u16().map_err(|_| "eof")? as u32;
     }
-
     let mut locale_script = String::new();
     let mut locale_variant = String::new();
     if size >= 48 {
         locale_script = c.read_ascii(4).map_err(|_| "eof")?;
         locale_variant = c.read_ascii(8).map_err(|_| "eof")?;
     }
-
     let mut screen_layout2 = 0;
     let mut color_mode = 0;
     if size >= 52 {
@@ -711,18 +640,18 @@ fn parse_config(c: &mut Cursor) -> Result<ResConfig, String> {
         color_mode = c.read_u8().map_err(|_| "eof")? as u32;
         let _ = c.read_u16();
     }
-
-    // Data beyond this point is non-standard.
     let bytes_read = (c.position() - start) as usize;
     let mut unknown: Option<Vec<u8>> = None;
     let exceeding = size as i64 - bytes_read as i64;
     if exceeding > 0 {
-        let buf = c.read_bytes(exceeding as usize).map_err(|_| "eof")?.to_vec();
+        let buf = c
+            .read_bytes(exceeding as usize)
+            .map_err(|_| "eof")?
+            .to_vec();
         if buf.iter().any(|&b| b != 0) {
             unknown = Some(buf);
         }
     }
-
     let mut config = ResConfig {
         mcc,
         mnc,
@@ -757,40 +686,36 @@ fn parse_config(c: &mut Cursor) -> Result<ResConfig, String> {
     config.is_invalid = invalid;
     Ok(config)
 }
-
 fn unpack_language_or_region(input: &[u8], base: u8) -> String {
     if input.is_empty() || input[0] == 0 {
         return String::new();
     }
-    let mut bytes = input.to_vec();
-    if (input[0] & 0x80) != 0 {
-        bytes = vec![
+    let bytes = if (input[0] & 0x80) != 0 && input.len() >= 2 {
+        vec![
             base.wrapping_add(input[1] & 0x1F),
-            base.wrapping_add((input[1] & 0xE0) >> 5).wrapping_add((input[0] & 0x03) << 3),
+            base.wrapping_add((input[1] & 0xE0) >> 5)
+                .wrapping_add((input[0] & 0x03) << 3),
             base.wrapping_add((input[0] & 0x7C) >> 2),
-        ];
-    }
-    bytes.iter().map(|&b| b as char).collect()
+        ]
+    } else {
+        input.to_vec()
+    };
+    bytes.into_iter().map(char::from).collect()
 }
-
-/// parseEntry port. Returns (key index, Option<value>) — None value means "malformed, skip".
 fn parse_entry(
     c: &mut Cursor,
     value_pool: Option<&StringPool>,
     type_name: &str,
     group_id: u8,
-) -> Result<Option<(u32, Option<ResValue>)>, String> {
+) -> Result<Option<(u32, Option<ResValue>, bool)>, String> {
     let size = c.read_u16().map_err(|e| e.to_string())? as u32;
     let flags = c.read_u16().map_err(|e| e.to_string())? as u32;
     let key = c.read_i32().map_err(|e| e.to_string())?;
-
     let is_complex = (flags & ENTRY_FLAG_COMPLEX) != 0;
     let is_compact = (flags & ENTRY_FLAG_COMPACT) != 0;
-
     if key == -1 && !is_compact {
         return Ok(None);
     }
-
     let value;
     let mut key = key as u32;
     if is_complex && !is_compact {
@@ -802,10 +727,8 @@ fn parse_entry(
     } else {
         value = parse_item(c, value_pool, type_name, false, group_id)?;
     }
-
-    Ok(Some((key, value)))
+    Ok(Some((key, value, is_compact)))
 }
-
 fn parse_bag(
     c: &mut Cursor,
     value_pool: Option<&StringPool>,
@@ -814,12 +737,10 @@ fn parse_bag(
 ) -> Result<Option<ResValue>, String> {
     let parent_id = c.read_u32().map_err(|e| e.to_string())?;
     let count = c.read_u32().map_err(|e| e.to_string())? as usize;
-
     if type_name == "id" {
         return Ok(Some(ResValue::CustomId));
     }
-
-    let mut raw_items: Vec<(u32, ResValue)> = Vec::with_capacity(count);
+    let mut raw_items: Vec<(u32, ResValue)> = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
         let name = c.read_u32().map_err(|e| e.to_string())?;
         let value = parse_item(c, value_pool, type_name, true, group_id)?;
@@ -827,14 +748,11 @@ fn parse_bag(
             raw_items.push((name, v));
         }
     }
-
     match BagValue::parse(type_name, group_id, parent_id, &raw_items) {
         Some(b) => Ok(Some(ResValue::Bag(b))),
         None => Ok(None),
     }
 }
-
-/// parseItem(typeName, inBag): reads the Res_value header then dispatches.
 fn parse_item(
     c: &mut Cursor,
     value_pool: Option<&StringPool>,
@@ -851,7 +769,6 @@ fn parse_item(
     let data = c.read_i32().map_err(|e| e.to_string())?;
     parse_item_typed(value_pool, type_name, in_bag, vtype, data, group_id)
 }
-
 fn parse_item_typed(
     value_pool: Option<&StringPool>,
     type_name: &str,
@@ -860,13 +777,6 @@ fn parse_item_typed(
     data: i32,
     group_id: u8,
 ) -> Result<Option<ResValue>, String> {
-    // ID resource special handling.
-    if type_name == "id"
-        && (data == 0 || (vtype != TYPE_REFERENCE && vtype != TYPE_DYNAMIC_REFERENCE))
-    {
-        return Ok(Some(ResValue::CustomId));
-    }
-
     if vtype == TYPE_STRING {
         let pool = value_pool.ok_or("Missing value string pool.")?;
         let text = match pool.get_text(data as i64) {
@@ -875,10 +785,11 @@ fn parse_item_typed(
         };
         let is_plain_str = !text.is_styled() && !text.value().is_empty();
         if is_plain_str && !in_bag && type_name != "string" {
-            return Ok(Some(ResValue::FileRef { path: text.value().to_string() }));
+            return Ok(Some(ResValue::FileRef {
+                path: text.value().to_string(),
+            }));
         }
         return Ok(Some(ResValue::Str { text }));
     }
-
     Ok(Some(ResValue::parse_item(group_id, vtype, data)))
 }

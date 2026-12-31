@@ -1,16 +1,8 @@
-mod cursor;
-mod decode;
-mod dex;
-mod meta;
-mod res;
-mod build;
-mod zip;
-
 use apktool_rs::res::decoder::{DecodeConfig, ResolveMode};
 use std::path::PathBuf;
 use std::process::exit;
 
-const VERSION: &str = "3.0.3";
+const VERSION: &str = "0.0.1-dev";
 
 fn print_usage() {
     println!(
@@ -67,9 +59,12 @@ fn collect_opts(rest: &[String]) -> (Vec<(char, String)>, Vec<PathBuf>) {
             }
             i += 1;
         } else if a.starts_with('-') && a.len() >= 2 {
-            let c = a.chars().nth(1).unwrap();
+            let Some(c) = a[1..].chars().next() else {
+                i += 1;
+                continue;
+            };
             match c {
-                'o' | 'p' | 'j' | 't' | 'a' | 'l' | 'R' => {
+                'o' | 'p' | 't' | 'a' | 'l' | 'R' => {
                     if a.len() > 2 {
                         opts.push((c, a[2..].to_string()));
                         i += 1;
@@ -124,7 +119,6 @@ fn cmd_decode(rest: Vec<String>) {
         analysis_mode: opts.iter().any(|(c, _)| *c == 'D'),
         resolve_mode: ResolveMode::Default,
         version: VERSION.to_string(),
-        jobs: 1,
     };
     if let Some(mode) = opt(&opts, 'R') {
         config.resolve_mode = match mode.as_str() {
@@ -138,7 +132,10 @@ fn cmd_decode(rest: Vec<String>) {
     match apktool_rs::decode::decode(apk_file, &out_dir, config) {
         Ok(()) => println!("I: Copying assets and libs..."),
         Err(e) => {
-            eprintln!("Exception in thread \"main\" brut.androlib.AndrolibException: {}", e);
+            eprintln!(
+                "Exception in thread \"main\" brut.androlib.AndrolibException: {}",
+                e
+            );
             exit(1);
         }
     }
@@ -155,10 +152,13 @@ fn cmd_build(rest: Vec<String>) {
         Some(o) => PathBuf::from(o),
         None => PathBuf::from("out.apk"),
     };
-    match dex::build_dir(apk_dir, &out_apk, opts) {
+    match apktool_rs::dex::build_dir(apk_dir, &out_apk, opts) {
         Ok(()) => println!("I: Built {}", out_apk.display()),
         Err(e) => {
-            eprintln!("Exception in thread \"main\" brut.androlib.AndrolibException: {}", e);
+            eprintln!(
+                "Exception in thread \"main\" brut.androlib.AndrolibException: {}",
+                e
+            );
             exit(1);
         }
     }

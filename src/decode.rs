@@ -1,86 +1,134 @@
-// ApkDecoder ported from brut.androlib.ApkDecoder.
 use crate::meta::ApkInfo;
-use crate::res::decoder::{ApkInfoState, DecodeConfig, ResDecoder};
+use crate::res::decoder::{DecodeConfig, ResDecoder};
 use crate::zip::ZipFile;
 use std::collections::HashSet;
-use std::path::Path;
-
+use std::path::{Path, PathBuf};
 const NO_COMPRESS_EXTS: &[&str] = &[
-    "dex", "arsc", "so", "jpg", "jpeg", "png", "gif", "wav", "mp2", "mp3", "ogg", "aac", "mpg", "mpeg", "mid", "midi",
-    "smf", "jet", "rtttl", "imy", "xmf", "mp4", "m4a", "m4v", "3gp", "3gpp", "3g2", "3gpp2", "amr", "awb", "wma",
-    "wmv", "webm", "webp", "mkv",
+    "jpg", "jpeg", "png", "gif", "wav", "mp2", "mp3", "ogg", "aac", "mpg", "mpeg", "mid", "midi",
+    "smf", "jet", "rtttl", "imy", "xmf", "mp4", "m4a", "m4v", "3gp", "3gpp", "3g2", "3gpp2", "amr",
+    "awb", "wma", "wmv", "webm", "webp", "mkv",
 ];
-
-const RAW_DIRS: &[&str] = &["assets", "lib"];
-
-fn is_classes_dex(name: &str) -> bool {
-    // classes([2-9]|[1-9][0-9]+)?\.dex
-    if let Some(rest) = name.strip_prefix("classes") {
-        if let Some(n) = rest.strip_suffix(".dex") {
-            if n.is_empty() {
-                return true;
+const RAW_DIRS: &[&str] = &["assets", "lib", "libs", "kotlin"];
+fn directory_files_recursive(zip: &ZipFile) -> Vec<String> {
+    fn walk(prefix: &str, names: &[String], out: &mut Vec<String>) {
+        let mut dirs: Vec<String> = Vec::new();
+        for full in names {
+            let Some(rest) = full.strip_prefix(prefix) else {
+                continue;
+            };
+            if rest.is_empty() {
+                continue;
             }
-            return n.bytes().all(|b| b.is_ascii_digit()) && !n.starts_with('0') || n == "0" && false;
-        }
-    }
-    false
-}
-
-fn is_original_file(name: &str) -> bool {
-    if name == "AndroidManifest.xml" {
-        return true;
-    }
-    if let Some(rest) = name.strip_prefix("META-INF/") {
-        if !rest.contains('/') {
-            if let Some(dot) = rest.rfind('.') {
-                let ext = &rest[dot + 1..];
-                if matches!(ext, "RSA" | "SF" | "MF") {
-                    return true;
+            if let Some(pos) = rest.find('/') {
+                let d = &rest[..pos];
+                if !dirs.iter().any(|x| x == d) {
+                    dirs.push(d.to_string());
                 }
+            } else {
+                out.push(full.clone());
             }
         }
+        for d in dirs {
+            let p = format!("{}{}/", prefix, d);
+            walk(&p, names, out);
+        }
     }
-    name == "stamp-cert-sha256"
+    let names = zip.file_names();
+    let mut out = Vec::new();
+    walk("", &names, &mut out);
+    out
 }
-
+fn file_extension(name: &str) -> String {
+    let sep = name.rfind('/').map(|i| i + 1).unwrap_or(0);
+    let base = &name[sep..];
+    match base.rfind('.') {
+        Some(i) => base[i + 1..].to_string(),
+        None => String::new(),
+    }
+}
+fn is_classes_dex(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("classes")
+        .and_then(|rest| rest.strip_suffix(".dex"))
+    else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    if !rest.bytes().all(|b| b.is_ascii_digit()) || rest.starts_with('0') {
+        return false;
+    }
+    rest != "1"
+}
+fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.starts_with('/') || name.contains('\0') || name.contains('\\') {
+        return None;
+    }
+    let mut out = root.to_path_buf();
+    for component in name.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return None;
+        }
+        out.push(component);
+    }
+    Some(out)
+}
+fn is_original_file(name: &str) -> bool {
+    name == "AndroidManifest.xml" || name == "stamp-cert-sha256" || name.starts_with("META-INF/")
+}
 fn is_standard_file(name: &str) -> bool {
-    if name == "resources.arsc" {
-        return true;
-    }
-    if is_classes_dex(name) || is_original_file(name) {
-        return true;
-    }
-    for dir in RAW_DIRS {
-        let prefix = format!("{}/", dir);
-        if name.starts_with(&prefix) {
+    const STANDARD: &[&str] = &[
+        "classes.dex",
+        "AndroidManifest.xml",
+        "resources.arsc",
+        "res",
+        "r",
+        "R",
+        "lib",
+        "libs",
+        "assets",
+        "META-INF",
+        "kotlin",
+    ];
+    for base in STANDARD {
+        if name == *base || name.starts_with(&format!("{}/", base)) {
             return true;
         }
     }
     false
 }
-
 pub fn decode(apk_path: &Path, out_dir: &Path, config: DecodeConfig) -> Result<(), String> {
-    decode_inner(apk_path, out_dir, config, std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
+    decode_inner(
+        apk_path,
+        out_dir,
+        config,
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+    )
 }
-
-pub fn decode_inner(apk_path: &Path, out_dir: &Path, config: DecodeConfig, jobs: usize) -> Result<(), String> {
+pub fn decode_inner(
+    apk_path: &Path,
+    out_dir: &Path,
+    config: DecodeConfig,
+    jobs: usize,
+) -> Result<(), String> {
     if !config.force && out_dir.exists() {
-        return Err(format!("Destination directory already exists. Use -f switch if you want to overwrite it: {}", out_dir.display()));
+        return Err(format!(
+            "Destination directory already exists. Use -f switch if you want to overwrite it: {}",
+            out_dir.display()
+        ));
     }
     if out_dir.exists() {
         std::fs::remove_dir_all(out_dir).map_err(|e| e.to_string())?;
     }
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-
     let zip = ZipFile::open(apk_path).map_err(|e| format!("Could not open apk: {}", e))?;
     let has_sources = zip.contains("classes.dex");
     let has_manifest = zip.contains("AndroidManifest.xml");
     let has_resources = zip.contains("resources.arsc");
-
-    let mut info = ApkInfoState::new();
     let mut res_decoder = ResDecoder::new(&zip, out_dir, config.clone());
-
-    // Decode sources (dex -> smali): parse all dexes, then one work-stealing pool.
     let mut dex_files: HashSet<String> = HashSet::new();
     if has_sources && !config.no_src {
         let mut parsed: Vec<(crate::dex::model::Dex, std::path::PathBuf)> = Vec::new();
@@ -111,46 +159,34 @@ pub fn decode_inner(apk_path: &Path, out_dir: &Path, config: DecodeConfig, jobs:
             crate::dex::set_inferred_api_level(api);
         }
     }
-
-    eprintln_if_debug("decode: before resources");
-    // Decode resources.
     let mut res_file_map = std::collections::HashMap::new();
     if has_resources && !config.no_res {
         if config.only_manifest {
-            // Load table only.
             res_decoder.load_table()?;
         } else {
             res_decoder.decode_resources()?;
             res_file_map = res_decoder.res_file_map.clone();
         }
     }
-
-    eprintln_if_debug("decode: before manifest");
-    // Decode manifest.
     if has_manifest && !config.no_res {
         res_decoder.decode_manifest()?;
     } else if has_manifest {
-        // Raw copy.
         let data = zip.read("AndroidManifest.xml").map_err(|e| e.to_string())?;
         std::fs::write(out_dir.join("AndroidManifest.xml"), data).map_err(|e| e.to_string())?;
     }
-
-    info = res_decoder.info;
+    let mut info = res_decoder.info;
     if !has_manifest || config.no_res {
-        // Store the inferred dex opcode API level as minSdkVersion.
-        // (mirrors ApkDecoder.writeApkInfo)
         let api = crate::dex::inferred_api_level();
         if api > 0 {
             info.min_sdk_version = Some(api.to_string());
         }
     }
-
-    eprintln_if_debug("decode: before copies");
-    // Copy original files.
     let original_dir = out_dir.join("original");
     for name in zip.file_names().iter() {
         if is_original_file(name) {
-            let dest = original_dir.join(name);
+            let Some(dest) = safe_join(&original_dir, name) else {
+                continue;
+            };
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
@@ -159,8 +195,6 @@ pub fn decode_inner(apk_path: &Path, out_dir: &Path, config: DecodeConfig, jobs:
             }
         }
     }
-
-    // Copy raw files (assets/, lib/).
     for dir in RAW_DIRS {
         if config.no_assets && *dir == "assets" {
             continue;
@@ -170,10 +204,13 @@ pub fn decode_inner(apk_path: &Path, out_dir: &Path, config: DecodeConfig, jobs:
             if !name.starts_with(&prefix) {
                 continue;
             }
-            if is_original_file(name) || dex_files.contains(name) || res_file_map.contains_key(name) {
+            if is_original_file(name) || dex_files.contains(name) || res_file_map.contains_key(name)
+            {
                 continue;
             }
-            let dest = out_dir.join(name);
+            let Some(dest) = safe_join(out_dir, name) else {
+                continue;
+            };
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
@@ -182,65 +219,119 @@ pub fn decode_inner(apk_path: &Path, out_dir: &Path, config: DecodeConfig, jobs:
             }
         }
     }
-
-    // Copy unknown files.
+    let dir_files = directory_files_recursive(&zip);
     let unknown_dir = out_dir.join("unknown");
-    for name in zip.file_names().iter() {
-        if !is_standard_file(name) && !dex_files.contains(name) && !res_file_map.contains_key(name) {
-            let dest = unknown_dir.join(name);
+    let mut unknown_files: Vec<(String, String)> = Vec::new();
+    let mut entry_by_name: std::collections::HashMap<&str, &crate::zip::ZipEntry> =
+        std::collections::HashMap::new();
+    for entry in zip.entries.iter() {
+        entry_by_name.entry(entry.name.as_str()).or_insert(entry);
+    }
+    for name in dir_files.iter() {
+        if !is_standard_file(name) && !name.ends_with(".dex") && !res_file_map.contains_key(name) {
+            let Some(dest) = safe_join(&unknown_dir, name) else {
+                continue;
+            };
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             if let Ok(data) = zip.read(name) {
                 std::fs::write(&dest, data).map_err(|e| e.to_string())?;
             }
+            if let Some(entry) = entry_by_name.get(name.as_str()) {
+                unknown_files.push((name.clone(), entry.method.to_string()));
+            }
         }
     }
-
-    // Record uncompressed files.
-    let mut uncompressed_exts: HashSet<String> = HashSet::new();
-    let mut uncompressed_files: HashSet<String> = HashSet::new();
-    for entry in zip.entries.iter() {
+    let mut do_not_compress: Vec<String> = Vec::new();
+    for name in dir_files.iter() {
+        if !is_standard_file(name) {
+            continue;
+        }
+        let Some(entry) = entry_by_name.get(name.as_str()) else {
+            continue;
+        };
         if entry.method != 0 {
             continue;
         }
-        let name = &entry.name;
-        if entry.uncomp_size > 0 {
-            let ext = name.rsplit('.').next().unwrap_or("");
-            let has_dot = name.contains('.');
-            if has_dot && NO_COMPRESS_EXTS.contains(&ext) {
-                uncompressed_exts.insert(ext.to_string());
-                continue;
-            }
+        let mut ext = String::new();
+        if entry.uncomp_size != 0 {
+            ext = file_extension(name);
         }
-        let mapped = res_file_map.get(name).cloned().unwrap_or_else(|| name.clone());
-        uncompressed_files.insert(mapped);
+        let mapped = if !ext.is_empty() && NO_COMPRESS_EXTS.iter().any(|e| ext.ends_with(e)) {
+            ext
+        } else {
+            let mut m = name.clone();
+            if let Some(v) = res_file_map.get(&m) {
+                m = v.clone();
+            }
+            m
+        };
+        if !do_not_compress.contains(&mapped) {
+            do_not_compress.push(mapped);
+        }
     }
-
-    // Exclude files with an already recorded extension.
-    if !uncompressed_exts.is_empty() && !uncompressed_files.is_empty() {
-        uncompressed_files.retain(|f| {
-            let ext = f.rsplit('.').next().unwrap_or("");
-            !uncompressed_exts.contains(ext)
-        });
-    }
-
-    let mut do_not_compress: Vec<String> = Vec::new();
-    let mut exts: Vec<String> = uncompressed_exts.into_iter().collect();
-    exts.sort();
-    do_not_compress.extend(exts);
-    let mut files: Vec<String> = uncompressed_files.into_iter().collect();
-    files.sort();
-    do_not_compress.extend(files);
-
-    let apk_info = ApkInfo::from_state(&info, &config.version, apk_path.file_name().unwrap().to_str().unwrap(), do_not_compress);
+    let apk_name = apk_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("apk");
+    let apk_info = ApkInfo::from_state(
+        &info,
+        &config.version,
+        apk_name,
+        do_not_compress,
+        unknown_files,
+    );
     apk_info.save(out_dir).map_err(|e| e.to_string())?;
-
     Ok(())
 }
-
-fn eprintln_if_debug(msg: &str) {
-    if std::env::var("APKTOOL_DEBUG").is_ok() {
-        eprintln!("{}", msg);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn classes_dex_names() {
+        for name in [
+            "classes.dex",
+            "classes2.dex",
+            "classes9.dex",
+            "classes10.dex",
+            "classes20.dex",
+        ] {
+            assert!(is_classes_dex(name), "{} should be valid", name);
+        }
+        for name in [
+            "classes1.dex",
+            "classes0.dex",
+            "classes02.dex",
+            "classes.dex.bak",
+            "foo/classes2.dex",
+            "classes-2.dex",
+        ] {
+            assert!(!is_classes_dex(name), "{} should be invalid", name);
+        }
+    }
+    #[test]
+    fn safe_join_rejects_traversal() {
+        let root = Path::new("/tmp/out");
+        assert_eq!(
+            safe_join(root, "res/values/a.xml"),
+            Some(PathBuf::from("/tmp/out/res/values/a.xml"))
+        );
+        for name in [
+            "",
+            "/absolute/file",
+            "../evil",
+            "a/../../evil",
+            "a\\..\\evil",
+            "a//b",
+            "a/./b",
+            "a\0b",
+        ] {
+            assert!(
+                safe_join(root, name).is_none(),
+                "{} should be rejected",
+                name
+            );
+        }
     }
 }
