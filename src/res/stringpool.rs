@@ -157,7 +157,7 @@ impl StringPool {
                 let len = string.chars().count() as i32;
                 let mut out = Vec::new();
                 for s in spans {
-                    if s.1 < 0 || s.1 > len || s.2 > len {
+                    if s.1 < 0 || s.1 > s.2 || s.2 > len {
                         continue;
                     }
                     out.push(Span {

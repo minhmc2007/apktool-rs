@@ -110,13 +110,9 @@ impl SmaliWriter {
             if c == 'L' {
                 self.write_class(&type_[i..]);
                 return;
-            } else if c == '[' {
-                self.push(c);
-            } else if matches!(c, 'Z' | 'B' | 'S' | 'C' | 'I' | 'J' | 'F' | 'D' | 'V') {
-                self.push(c);
-                return;
-            } else {
-                self.push(c);
+            }
+            self.push(c);
+            if c != '[' {
                 return;
             }
         }

@@ -2,9 +2,7 @@ mod common;
 
 #[test]
 fn parse_tries() {
-    let Some(d) = common::sample_dex() else {
-        return;
-    };
+    let d = common::sample_dex();
     let mut methods_with_tries = 0usize;
     for cd in &d.class_defs {
         let Some(cdata) = &cd.class_data else {

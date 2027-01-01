@@ -32,22 +32,20 @@ pub fn scan_refs(data: &[u8]) -> Vec<u32> {
                 let start_position = c.position().saturating_sub(16);
                 c.jump_to(start_position + attribute_start);
                 for _ in 0..attribute_count {
+                    let attribute_pos = c.position();
                     let _ = c.read_i32();
                     let _ = c.read_i32();
                     let _ = c.read_i32();
                     let value_size = c.read_u16().unwrap_or(0) as usize;
-                    if value_size < 8 {
-                        continue;
+                    if value_size >= 8 {
+                        let _ = c.skip(1);
+                        let vtype = c.read_u8().unwrap_or(0);
+                        let vdata = c.read_i32().unwrap_or(0);
+                        if matches!(vtype, 0x01 | 0x02 | 0x07 | 0x08) {
+                            out.push(vdata as u32);
+                        }
                     }
-                    let _ = c.skip(1);
-                    let vtype = c.read_u8().unwrap_or(0);
-                    let vdata = c.read_i32().unwrap_or(0);
-                    if matches!(vtype, 0x01 | 0x02 | 0x07 | 0x08) {
-                        out.push(vdata as u32);
-                    }
-                    if attribute_size > 20 {
-                        let _ = c.skip(attribute_size - 20);
-                    }
+                    c.jump_to(attribute_pos.saturating_add(attribute_size as u64));
                 }
                 parser.skip_chunk();
             }

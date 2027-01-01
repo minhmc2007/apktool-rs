@@ -63,11 +63,17 @@ impl<'a> Cursor<'a> {
         Ok(self.read_bytes(len)?.to_vec())
     }
     pub fn skip_io(&mut self, len: usize) -> io::Result<()> {
-        let _ = self.skip(len);
+        let end = self.end_for(len)?;
+        self.pos = end;
         Ok(())
     }
     pub fn skip(&mut self, len: usize) -> Result<(), String> {
-        self.pos = self.pos.saturating_add(len).min(self.data.len());
+        let end = self
+            .pos
+            .checked_add(len)
+            .filter(|&end| end <= self.data.len())
+            .ok_or_else(|| "read out of bounds".to_string())?;
+        self.pos = end;
         Ok(())
     }
     pub fn read_utf16(&mut self, chars: usize) -> io::Result<String> {

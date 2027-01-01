@@ -2,7 +2,9 @@ use crate::res::arsc::{ChunkParser, RES_STRING_POOL_TYPE, RES_XML_TYPE};
 use crate::res::encoder::encode_attribute_value_typed;
 use crate::res::serializer::ResXmlSerializer;
 use crate::res::stringpool::StringPool;
-use crate::res::table::{pkg_of, ResTable, APP_PACKAGE_ID, SYS_PACKAGE_ID};
+use crate::res::table::{
+    entry_of, pkg_of, type_of, ResTable, APP_PACKAGE_ID, DUMMY_PREFIX, SYS_PACKAGE_ID,
+};
 use crate::res::values::*;
 use std::cell::RefCell;
 pub const RES_XML_FIRST_CHUNK_TYPE: u16 = 0x0100;
@@ -151,34 +153,47 @@ impl NamespaceStack {
         self.get(index, false)
     }
 }
-pub enum HandlerEvent<'a> {
-    StartTag {
-        name: &'a str,
-        attrs: Vec<(String, String, String)>,
-    },
-    EndTag {
-        name: &'a str,
-    },
-}
 pub trait EventHandler {
-    fn on_event(&mut self, event: &HandlerEvent) -> bool;
+    fn on_start_tag(
+        &mut self,
+        _depth: usize,
+        _name: &str,
+        _attrs: &[(String, String, String)],
+    ) -> bool {
+        false
+    }
+    fn on_attribute(
+        &mut self,
+        _depth: usize,
+        _tag: &str,
+        _ns: &str,
+        _name: &str,
+        _value: &str,
+    ) -> bool {
+        false
+    }
+    fn on_end_tag(&mut self, _depth: usize, _name: &str) -> bool {
+        false
+    }
 }
 pub struct AxmlDecoder<'a> {
-    table: &'a ResTable,
+    table: &'a mut ResTable,
     ignore_raw_values: bool,
+    skip_unresolved: bool,
 }
 pub struct AxmlResult {
     pub has_raw_values: bool,
 }
 impl<'a> AxmlDecoder<'a> {
     pub fn new(
-        table: &'a ResTable,
+        table: &'a mut ResTable,
         ignore_raw_values: bool,
-        _skip_unresolved: bool,
+        skip_unresolved: bool,
     ) -> AxmlDecoder<'a> {
         AxmlDecoder {
             table,
             ignore_raw_values,
+            skip_unresolved,
         }
     }
     pub fn decode(
@@ -207,6 +222,7 @@ impl<'a> AxmlDecoder<'a> {
         parser.stream().jump_to(inner_start);
         let mut last_event_end = false;
         let mut pending_decrement = false;
+        let mut element_depth = 0usize;
         'outer: loop {
             if pending_decrement {
                 ns.decrement_depth();
@@ -313,25 +329,11 @@ impl<'a> AxmlDecoder<'a> {
                         attributes.push(attr);
                     }
                     ns.increment_depth();
+                    element_depth += 1;
                     let name = pool
                         .as_ref()
                         .and_then(|p| p.get_string(name_index as i64))
                         .unwrap_or_default();
-                    let ns_start = ns.get_count(ns.get_depth() - 1);
-                    let ns_end = ns.get_count(ns.get_depth());
-                    for i in ns_start..ns_end {
-                        let prefix_idx = ns.get_prefix(i);
-                        let uri_idx = ns.get_uri(i);
-                        let prefix = pool
-                            .as_ref()
-                            .and_then(|p| p.get_string(prefix_idx as i64))
-                            .unwrap_or_default();
-                        let uri = pool
-                            .as_ref()
-                            .and_then(|p| p.get_string(uri_idx as i64))
-                            .unwrap_or_default();
-                        serial.set_prefix(&prefix, &uri);
-                    }
                     let elem_ns = pool
                         .as_ref()
                         .and_then(|p| p.get_string(namespace_index as i64))
@@ -349,14 +351,37 @@ impl<'a> AxmlDecoder<'a> {
                     }
                     let mut handler_skip = false;
                     if let Some(h) = handler.as_deref_mut() {
-                        handler_skip = h.on_event(&HandlerEvent::StartTag {
-                            name: &name,
-                            attrs: handler_attrs.clone(),
-                        });
+                        handler_skip = h.on_start_tag(element_depth, &name, &handler_attrs);
                     }
                     if !handler_skip {
-                        serial.start_tag(Some(&elem_ns), &name);
+                        let ns_start = ns.get_count(ns.get_depth() - 1);
+                        let ns_end = ns.get_count(ns.get_depth());
+                        for i in ns_start..ns_end {
+                            let prefix_idx = ns.get_prefix(i);
+                            let uri_idx = ns.get_uri(i);
+                            let prefix = pool
+                                .as_ref()
+                                .and_then(|p| p.get_string(prefix_idx as i64))
+                                .unwrap_or_default();
+                            let uri = pool
+                                .as_ref()
+                                .and_then(|p| p.get_string(uri_idx as i64))
+                                .unwrap_or_default();
+                            serial.set_prefix(&prefix, &uri);
+                        }
+                        let elem_ns_opt = if elem_ns.is_empty() {
+                            None
+                        } else {
+                            Some(elem_ns.as_str())
+                        };
+                        serial.start_tag(elem_ns_opt, &name);
                         for (a_ns, a_name, a_val) in &handler_attrs {
+                            let suppressed = handler.as_deref_mut().map_or(false, |h| {
+                                h.on_attribute(element_depth, &name, a_ns, a_name, a_val)
+                            });
+                            if suppressed {
+                                continue;
+                            }
                             let a_ns_opt = if a_ns.is_empty() {
                                 None
                             } else {
@@ -381,11 +406,17 @@ impl<'a> AxmlDecoder<'a> {
                     last_event_end = true;
                     let mut handler_skip = false;
                     if let Some(h) = handler.as_deref_mut() {
-                        handler_skip = h.on_event(&HandlerEvent::EndTag { name: &name });
+                        handler_skip = h.on_end_tag(element_depth, &name);
                     }
                     if !handler_skip {
-                        serial.end_tag(Some(&elem_ns), &name);
+                        let elem_ns_opt = if elem_ns.is_empty() {
+                            None
+                        } else {
+                            Some(elem_ns.as_str())
+                        };
+                        serial.end_tag(elem_ns_opt, &name);
                     }
+                    element_depth -= 1;
                     pending_decrement = true;
                 }
                 RES_XML_CDATA_TYPE => {
@@ -416,13 +447,26 @@ impl<'a> AxmlDecoder<'a> {
         }
     }
     fn render_attribute(
-        &self,
+        &mut self,
         index: usize,
         attributes: &[Attribute],
         pool: &Option<StringPool>,
         resource_map: &[u32],
         has_raw_values: bool,
     ) -> (String, String, String) {
+        let (a_ns, name, name_id) =
+            self.render_attribute_name(attributes, index, pool, resource_map);
+        let attr = &attributes[index];
+        let value = self.render_attribute_value(attr, name_id, pool, has_raw_values);
+        (a_ns, name, value)
+    }
+    fn render_attribute_name(
+        &mut self,
+        attributes: &[Attribute],
+        index: usize,
+        pool: &Option<StringPool>,
+        resource_map: &[u32],
+    ) -> (String, String, u32) {
         let attr = &attributes[index];
         let name_id = if attr.name >= 0 && (attr.name as usize) < resource_map.len() {
             resource_map[attr.name as usize]
@@ -450,20 +494,52 @@ impl<'a> AxmlDecoder<'a> {
                 }
             }
         };
-        let mut name = String::new();
         if name_id != 0 {
             if let Some(spec) = self.table.resolve_spec(name_id) {
-                name = spec.name.clone();
+                return (a_ns, spec.name.clone(), name_id);
             }
         }
-        if name.is_empty() {
-            name = pool
-                .as_ref()
-                .and_then(|p| p.get_string(attr.name as i64))
-                .unwrap_or_default();
+        let mut name = pool
+            .as_ref()
+            .and_then(|p| p.get_string(attr.name as i64))
+            .unwrap_or_default();
+        if name_id != 0 {
+            let target = self
+                .table
+                .main_group
+                .or_else(|| self.table.get_package_group_index(SYS_PACKAGE_ID));
+            if let Some(gi) = target {
+                let group_id = self.table.package_groups[gi].id;
+                if !self.skip_unresolved && pkg_of(name_id) == group_id {
+                    let type_id = type_of(name_id);
+                    let entry_id = entry_of(name_id);
+                    if name.is_empty() {
+                        name = format!("{}0x{:08x}", DUMMY_PREFIX, name_id);
+                    }
+                    let pkg = self.table.package_groups[gi].base_mut();
+                    if !pkg.type_specs.contains_key(&type_id) {
+                        let _ = pkg.add_type_spec(type_id, "attr");
+                        pkg.add_type(type_id, "");
+                    }
+                    if pkg
+                        .add_entry_spec(group_id, type_id, entry_id, &name)
+                        .is_ok()
+                    {
+                        if let Some(spec) = pkg.get_entry_spec(group_id, type_id, entry_id) {
+                            name = spec.name.clone();
+                        }
+                        let _ = pkg.add_entry(
+                            group_id,
+                            type_id,
+                            entry_id,
+                            "",
+                            ResValue::Bag(BagValue::Attr(AttrData::default_attr())),
+                        );
+                    }
+                }
+            }
         }
-        let value = self.render_attribute_value(attr, name_id, pool, has_raw_values);
-        (a_ns, name, value)
+        (a_ns, name, name_id)
     }
     fn render_attribute_value(
         &self,
@@ -485,11 +561,7 @@ impl<'a> AxmlDecoder<'a> {
                 .and_then(|p| p.get_text(attr.value_data as i64))
                 .map(|text| ResValue::Str { text })
         } else {
-            Some(ResValue::parse_item(
-                self.ref_group_id(),
-                attr.value_type,
-                attr.value_data,
-            ))
+            ResValue::parse_item(self.ref_group_id(), attr.value_type, attr.value_data)
         };
         let mut decoded: Option<String> = None;
         if let Some(value) = &value {

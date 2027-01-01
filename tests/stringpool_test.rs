@@ -4,12 +4,10 @@ use apktool_rs::res::arsc::ArscParser;
 
 #[test]
 fn parse_sample_arsc() {
-    let Some(zip) = common::sample_zip() else {
-        return;
-    };
-    let Ok(arsc) = zip.read("resources.arsc") else {
-        return;
-    };
+    let zip = common::sample_zip();
+    let arsc = zip
+        .read("resources.arsc")
+        .expect("sample APK has resources.arsc");
     let mut parser = ArscParser::new(false, false);
     parser.parse(&arsc).unwrap();
     let t = &parser.table;

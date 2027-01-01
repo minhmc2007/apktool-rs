@@ -1,5 +1,8 @@
 use crate::cursor::Cursor;
+use std::io::Write;
 const COLOR_TICK: u8 = 0x00;
+// Alpha values for which OpenJDK's PNG unpremultiplication rounds an exact
+// half-way quotient down; matching ImageIO requires the same tie-break.
 const TIE_DOWN: [u8; 51] = [
     22, 26, 36, 38, 46, 52, 54, 56, 70, 74, 84, 86, 88, 90, 92, 94, 104, 108, 110, 114, 118, 130,
     138, 142, 144, 150, 152, 154, 156, 158, 166, 168, 172, 174, 176, 184, 188, 194, 196, 200, 206,
@@ -47,7 +50,7 @@ pub fn decode_nine_patch(data: &[u8]) -> Option<Vec<u8>> {
             (Some(plte), trns) => {
                 let trns = trns.clone().unwrap_or_default();
                 Some(
-                    plte.chunks(3)
+                    plte.chunks_exact(3)
                         .enumerate()
                         .map(|(i, c)| {
                             let a = trns.get(i).copied().unwrap_or(255);
@@ -61,20 +64,29 @@ pub fn decode_nine_patch(data: &[u8]) -> Option<Vec<u8>> {
     } else {
         None
     };
-    let dw = w + 2;
-    let dh = h + 2;
-    let mut dst = vec![0u8; dw * dh * 4];
+    let dw = w.checked_add(2)?;
+    let dh = h.checked_add(2)?;
+    let dst_len = dw.checked_mul(dh)?.checked_mul(4)?;
+    let mut dst = Vec::new();
+    dst.try_reserve_exact(dst_len).ok()?;
+    dst.resize(dst_len, 0u8);
     for y in 0..h {
         for x in 0..w {
-            let sp = (y * w + x) * channels;
-            let dp = ((y + 1) * dw + (x + 1)) * 4;
+            let sp = y.checked_mul(w)?.checked_add(x)?.checked_mul(channels)?;
+            let sample = buf.get(sp..sp.checked_add(channels)?)?;
+            let dp = y
+                .checked_add(1)?
+                .checked_mul(dw)?
+                .checked_add(x.checked_add(1)?)?
+                .checked_mul(4)?;
+            let pixel = dst.get_mut(dp..dp.checked_add(4)?)?;
             let (r, g, b, a) = match info.color_type {
-                png::ColorType::Rgba => (buf[sp], buf[sp + 1], buf[sp + 2], buf[sp + 3]),
-                png::ColorType::Rgb => (buf[sp], buf[sp + 1], buf[sp + 2], 255),
-                png::ColorType::Grayscale => (buf[sp], buf[sp], buf[sp], 255),
-                png::ColorType::GrayscaleAlpha => (buf[sp], buf[sp], buf[sp], buf[sp + 1]),
+                png::ColorType::Rgba => (sample[0], sample[1], sample[2], sample[3]),
+                png::ColorType::Rgb => (sample[0], sample[1], sample[2], 255),
+                png::ColorType::Grayscale => (sample[0], sample[0], sample[0], 255),
+                png::ColorType::GrayscaleAlpha => (sample[0], sample[0], sample[0], sample[1]),
                 png::ColorType::Indexed => {
-                    let idx = buf[sp] as usize;
+                    let idx = sample[0] as usize;
                     match palette.as_ref().and_then(|p| p.get(idx)) {
                         Some(rgba) => (rgba[0], rgba[1], rgba[2], rgba[3]),
                         None => (0, 0, 0, 0),
@@ -83,20 +95,16 @@ pub fn decode_nine_patch(data: &[u8]) -> Option<Vec<u8>> {
             };
             let direct_copy = info.color_type == png::ColorType::GrayscaleAlpha;
             if direct_copy {
-                dst[dp] = r;
-                dst[dp + 1] = g;
-                dst[dp + 2] = b;
-                dst[dp + 3] = a;
+                pixel.copy_from_slice(&[r, g, b, a]);
             } else if a == 0 {
-                dst[dp] = 0;
-                dst[dp + 1] = 0;
-                dst[dp + 2] = 0;
-                dst[dp + 3] = 0;
+                pixel.copy_from_slice(&[0, 0, 0, 0]);
             } else {
-                dst[dp] = unpremultiply(r, a);
-                dst[dp + 1] = unpremultiply(g, a);
-                dst[dp + 2] = unpremultiply(b, a);
-                dst[dp + 3] = a;
+                pixel.copy_from_slice(&[
+                    unpremultiply(r, a),
+                    unpremultiply(g, a),
+                    unpremultiply(b, a),
+                    a,
+                ]);
             }
         }
     }
@@ -104,55 +112,72 @@ pub fn decode_nine_patch(data: &[u8]) -> Option<Vec<u8>> {
         &mut dst,
         dw,
         h + 1,
-        np.padding_left + 1,
-        w as i32 - np.padding_right,
+        np.padding_left.saturating_add(1),
+        (w as i32).saturating_sub(np.padding_right),
     );
     draw_v_line(
         &mut dst,
         dw,
+        dh,
         w + 1,
-        np.padding_top + 1,
-        h as i32 - np.padding_bottom,
+        np.padding_top.saturating_add(1),
+        (h as i32).saturating_sub(np.padding_bottom),
     );
     if np.x_divs.is_empty() {
         draw_h_line(&mut dst, dw, 0, 1, w as i32);
     } else {
         let mut i = 0;
         while i + 1 < np.x_divs.len() {
-            draw_h_line(&mut dst, dw, 0, np.x_divs[i] + 1, np.x_divs[i + 1]);
+            draw_h_line(
+                &mut dst,
+                dw,
+                0,
+                np.x_divs[i].saturating_add(1),
+                np.x_divs[i + 1],
+            );
             i += 2;
         }
     }
     if np.y_divs.is_empty() {
-        draw_v_line(&mut dst, dw, 0, 1, h as i32);
+        draw_v_line(&mut dst, dw, dh, 0, 1, h as i32);
     } else {
         let mut i = 0;
         while i + 1 < np.y_divs.len() {
-            draw_v_line(&mut dst, dw, 0, np.y_divs[i] + 1, np.y_divs[i + 1]);
+            draw_v_line(
+                &mut dst,
+                dw,
+                dh,
+                0,
+                np.y_divs[i].saturating_add(1),
+                np.y_divs[i + 1],
+            );
             i += 2;
         }
     }
     if let Some(lb) = lb {
-        let (left, right, top, bottom) = (lb.left, lb.right, lb.top, lb.bottom);
         let red = [0xFF, 0x00, 0x00, 0xFF];
+        let left = lb.left.clamp(0, dw as i32);
         for i in 0..left {
             let x = 1 + i;
             if (x as usize) < dw {
                 set_pixel(&mut dst, dw, x as usize, h + 1, red);
             }
         }
+        let right = lb.right.clamp(0, w as i32 + 1);
         for i in 0..right {
             let x = (w as i32 - i) as usize;
             if x < dw {
                 set_pixel(&mut dst, dw, x, h + 1, red);
             }
         }
+        let top = lb.top.clamp(0, dh as i32);
         for i in 0..top {
             let y = 1 + i;
             if (y as usize) < dh {
                 set_pixel(&mut dst, dw, w + 1, y as usize, red);
             }
         }
+        let bottom = lb.bottom.clamp(0, h as i32 + 1);
         for i in 0..bottom {
             let y = (h as i32 - i) as usize;
             if y < dh {
@@ -162,35 +187,10 @@ pub fn decode_nine_patch(data: &[u8]) -> Option<Vec<u8>> {
     }
     encode_png_rgba(dw, dh, &dst)
 }
-#[link(name = "z")]
-extern "C" {
-    fn compressBound(source_len: std::os::raw::c_ulong) -> std::os::raw::c_ulong;
-    fn compress2(
-        dest: *mut u8,
-        dest_len: *mut std::os::raw::c_ulong,
-        source: *const u8,
-        source_len: std::os::raw::c_ulong,
-        level: std::os::raw::c_int,
-    ) -> std::os::raw::c_int;
-}
 fn zlib_compress_level4(data: &[u8]) -> Option<Vec<u8>> {
-    unsafe {
-        let bound = compressBound(data.len() as std::os::raw::c_ulong) as usize;
-        let mut out = vec![0u8; bound];
-        let mut out_len = bound as std::os::raw::c_ulong;
-        let rc = compress2(
-            out.as_mut_ptr(),
-            &mut out_len,
-            data.as_ptr(),
-            data.len() as std::os::raw::c_ulong,
-            4,
-        );
-        if rc != 0 {
-            return None;
-        }
-        out.truncate(out_len as usize);
-        Some(out)
-    }
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(4));
+    enc.write_all(data).ok()?;
+    enc.finish().ok()
 }
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -213,11 +213,15 @@ fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
 }
 fn encode_png_rgba(w: usize, h: usize, rgba: &[u8]) -> Option<Vec<u8>> {
-    let row_bytes = w * 4;
-    let mut raw = Vec::with_capacity(h * (row_bytes + 1));
+    let row_bytes = w.checked_mul(4)?;
+    let raw_len = h.checked_mul(row_bytes.checked_add(1)?)?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(raw_len).ok()?;
     for y in 0..h {
+        let start = y.checked_mul(row_bytes)?;
+        let end = start.checked_add(row_bytes)?;
         raw.push(0);
-        raw.extend_from_slice(&rgba[y * row_bytes..(y + 1) * row_bytes]);
+        raw.extend_from_slice(rgba.get(start..end)?);
     }
     let compressed = zlib_compress_level4(&raw)?;
     let mut out = Vec::new();
@@ -247,6 +251,10 @@ fn set_pixel(dst: &mut [u8], dw: usize, x: usize, y: usize, rgba: [u8; 4]) {
     }
 }
 fn draw_h_line(dst: &mut [u8], dw: usize, y: usize, x1: i32, x2: i32) {
+    let Some(max_x) = dw.checked_sub(1).and_then(|v| i32::try_from(v).ok()) else {
+        return;
+    };
+    let x2 = x2.min(max_x);
     let mut x = x1.max(0);
     while x <= x2 {
         set_pixel(
@@ -259,7 +267,11 @@ fn draw_h_line(dst: &mut [u8], dw: usize, y: usize, x1: i32, x2: i32) {
         x += 1;
     }
 }
-fn draw_v_line(dst: &mut [u8], dw: usize, x: usize, y1: i32, y2: i32) {
+fn draw_v_line(dst: &mut [u8], dw: usize, dh: usize, x: usize, y1: i32, y2: i32) {
+    let Some(max_y) = dh.checked_sub(1).and_then(|v| i32::try_from(v).ok()) else {
+        return;
+    };
+    let y2 = y2.min(max_y);
     let mut y = y1.max(0);
     while y <= y2 {
         set_pixel(

@@ -387,6 +387,7 @@ pub struct ResEntry {
     pub id: u32,
     pub qualifiers: String,
     pub value: ResValue,
+    pub flag: Option<(String, bool)>,
 }
 pub struct ResPackage {
     pub group_index: usize,
@@ -396,7 +397,7 @@ pub struct ResPackage {
     pub entry_specs: HashMap<u32, ResEntrySpec>,
     pub entry_spec_order: Vec<u32>,
     pub synthesized: HashSet<u32>,
-    pub entries: HashMap<(u32, String), ResEntry>,
+    pub entries: HashMap<(u32, String, Option<(String, bool)>), ResEntry>,
     pub name_registry: HashSet<String>,
     pub aliases: HashMap<u32, u32>,
     pub overlayables: Vec<ResOverlayable>,
@@ -510,8 +511,19 @@ impl ResPackage {
         qualifiers: &str,
         value: ResValue,
     ) -> Result<(), String> {
+        self.add_entry_with_flag(group_id, type_id, entry_id, qualifiers, value, None)
+    }
+    pub fn add_entry_with_flag(
+        &mut self,
+        group_id: u8,
+        type_id: u8,
+        entry_id: u32,
+        qualifiers: &str,
+        value: ResValue,
+        flag: Option<(String, bool)>,
+    ) -> Result<(), String> {
         let res_id = self.resolve_alias(res_id_of(group_id, type_id, entry_id));
-        let key = (res_id, qualifiers.to_string());
+        let key = (res_id, qualifiers.to_string(), flag.clone());
         if self.entries.contains_key(&key) {
             return Err(format!(
                 "Repeated entry: resId=0x{:08x}, config={}",
@@ -531,9 +543,22 @@ impl ResPackage {
                 id: entry_of(res_id),
                 qualifiers: qualifiers.to_string(),
                 value,
+                flag,
             },
         );
         Ok(())
+    }
+    pub fn has_entry_with_flag(
+        &self,
+        group_id: u8,
+        type_id: u8,
+        entry_id: u32,
+        qualifiers: &str,
+        flag: Option<&(String, bool)>,
+    ) -> bool {
+        let res_id = self.resolve_alias(res_id_of(group_id, type_id, entry_id));
+        self.entries
+            .contains_key(&(res_id, qualifiers.to_string(), flag.cloned()))
     }
     pub fn get_entry(
         &self,
@@ -543,7 +568,7 @@ impl ResPackage {
         qualifiers: &str,
     ) -> Option<&ResEntry> {
         let res_id = self.resolve_alias(res_id_of(group_id, type_id, entry_id));
-        self.entries.get(&(res_id, qualifiers.to_string()))
+        self.entries.get(&(res_id, qualifiers.to_string(), None))
     }
     pub fn list_entries(&self) -> Vec<&ResEntry> {
         self.entries.values().collect()
@@ -627,6 +652,7 @@ pub struct ResTable {
     pub has_compact: bool,
     pub sparse_resources: bool,
     pub shared_library: bool,
+    pub feature_flags: std::collections::BTreeSet<String>,
 }
 impl ResTable {
     pub fn new() -> ResTable {
@@ -641,6 +667,7 @@ impl ResTable {
             has_compact: false,
             sparse_resources: false,
             shared_library: false,
+            feature_flags: std::collections::BTreeSet::new(),
         }
     }
     pub fn add_package_group(
@@ -664,13 +691,22 @@ impl ResTable {
                 .map(|(i, _)| *i)
             {
                 Some(existing) => existing,
-                None => loop {
-                    let candidate = self.next_package_id;
-                    self.next_package_id = self.next_package_id.wrapping_add(1);
-                    if !self.dynamic_ref_table.iter().any(|(i, _)| *i == candidate) {
-                        break candidate;
+                None => {
+                    let mut chosen = None;
+                    let mut candidate = self.next_package_id;
+                    for _ in 0..=u8::MAX {
+                        if candidate != 0
+                            && !self.dynamic_ref_table.iter().any(|(i, _)| *i == candidate)
+                            && !self.package_groups.iter().any(|g| g.id == candidate)
+                        {
+                            chosen = Some(candidate);
+                            self.next_package_id = candidate.wrapping_add(1);
+                            break;
+                        }
+                        candidate = candidate.wrapping_add(1);
                     }
-                },
+                    chosen.ok_or_else(|| format!("No available package id for {}", name))?
+                }
             };
         }
         self.package_groups.push(ResPackageGroup::new(id, name));
@@ -729,7 +765,7 @@ impl ResTable {
         };
         let group = &mut self.package_groups[g];
         let alias = *group.base().aliases.get(&res_id).unwrap_or(&res_id);
-        let key = (alias, String::new());
+        let key = (alias, String::new(), None);
         for pkg in group.packages.iter_mut() {
             if let Some(entry) = pkg.entries.get_mut(&key) {
                 if let ResValue::Bag(crate::res::values::BagValue::Attr(a)) = &mut entry.value {

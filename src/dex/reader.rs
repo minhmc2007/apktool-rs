@@ -86,6 +86,13 @@ impl<'a> R<'a> {
         Ok(R { d: self.d, p: off })
     }
 }
+fn u16_from_u32(value: u32, what: &str) -> Result<u16, String> {
+    u16::try_from(value).map_err(|_| format!("{} index out of range: {}", what, value))
+}
+fn uleb_u16(ar: &mut R, what: &str) -> Result<u16, String> {
+    let value = ar.uleb()?;
+    u16_from_u32(value, what)
+}
 pub fn mutf8_to_utf16(data: &[u8]) -> Vec<u16> {
     let mut out: Vec<u16> = Vec::new();
     let mut i = 0;
@@ -269,7 +276,7 @@ impl Dex {
             let class_data_off = cr.u32()?;
             let static_values_off = cr.u32()?;
             let superclass = if super_idx != 0xFFFFFFFF {
-                Some(super_idx as u16)
+                Some(u16_from_u32(super_idx, "superclass")?)
             } else {
                 None
             };
@@ -310,7 +317,7 @@ impl Dex {
                 None
             };
             class_defs.push(ClassDef {
-                class: class_idx as u16,
+                class: u16_from_u32(class_idx, "class")?,
                 access,
                 superclass,
                 interfaces,
@@ -430,12 +437,18 @@ impl Dex {
                             Some(m) => (method.access & 0x0008 != 0, ctx.proto_params(m.proto)),
                             None => (method.access & 0x0008 != 0, Vec::new()),
                         };
+                        let last_instruction_address = code
+                            .insns_decoded
+                            .last()
+                            .map(|insn| code.insns.len() as u32 - insn.code_units)
+                            .unwrap_or(0);
                         code.debug = Some(Self::read_debug_info(
                             r,
                             code.debug_raw_off as usize,
                             code.registers,
                             is_static,
                             &param_types,
+                            last_instruction_address,
                             ctx,
                         )?);
                     }
@@ -489,7 +502,7 @@ impl Dex {
                     let type_idx = hr.uleb()?;
                     let addr = hr.uleb()?;
                     handlers.push(ExceptionHandler {
-                        exception_type: Some(type_idx as u16),
+                        exception_type: Some(u16_from_u32(type_idx, "exception type")?),
                         handler_addr: addr,
                     });
                 }
@@ -524,6 +537,7 @@ impl Dex {
         register_count: u16,
         is_static: bool,
         param_types: &[u16],
+        last_instruction_address: u32,
         ctx: &Ctx,
     ) -> Result<DebugInfo, String> {
         let mut dr = r.at(off)?;
@@ -604,6 +618,9 @@ impl Dex {
         let mut code_address: i64 = 0;
         let mut line_number: i64 = line_start as i64;
         loop {
+            if code_address > last_instruction_address as i64 {
+                break;
+            }
             let next = match dr.u8() {
                 Ok(v) => v,
                 Err(_) => break,
@@ -636,7 +653,7 @@ impl Dex {
                         None
                     };
                     let type_ = if type_idx >= 0 {
-                        Some(type_idx as u16)
+                        Some(u16_from_u32(type_idx as u32, "debug local type")?)
                     } else {
                         None
                     };
@@ -708,6 +725,9 @@ impl Dex {
                     let adjusted = next as i32 - 0x0A;
                     code_address += (adjusted / 15) as i64;
                     line_number += (adjusted % 15 - 4) as i64;
+                    if code_address > last_instruction_address as i64 {
+                        break;
+                    }
                     items.push(DebugItem::LineNumber {
                         code_address: code_address as u32,
                         line: line_number as i32,
@@ -881,7 +901,7 @@ fn read_annotation_set(r: &mut R, off: usize) -> Result<Vec<Annotation>, String>
     Ok(out)
 }
 fn read_encoded_annotation(ar: &mut R) -> Result<Annotation, String> {
-    let type_ = ar.uleb()? as u16;
+    let type_ = uleb_u16(ar, "annotation type")?;
     let size = ar.uleb()?;
     let mut elements = Vec::with_capacity(size as usize);
     for _ in 0..size {
@@ -917,6 +937,9 @@ fn read_sized_int(ar: &mut R, n: usize) -> Result<i32, String> {
     Ok(((v << shift) >> shift) as i32)
 }
 fn read_sized_uint(ar: &mut R, n: usize) -> Result<u32, String> {
+    if n > 4 {
+        return Err(format!("encoded uint size out of range: {}", n));
+    }
     Ok(read_encoded_bytes(ar, n)? as u32)
 }
 fn read_sized_long(ar: &mut R, n: usize) -> Result<i64, String> {
@@ -958,7 +981,10 @@ fn read_encoded_value(ar: &mut R) -> Result<EncodedValue, String> {
     Ok(match value_type {
         VT_BYTE => EncodedValue::Byte(read_sized_int(ar, 1)? as i8),
         VT_SHORT => EncodedValue::Short(read_sized_int(ar, value_size)? as i16),
-        VT_CHAR => EncodedValue::Char(read_sized_uint(ar, value_size)? as u16),
+        VT_CHAR => EncodedValue::Char(u16_from_u32(
+            read_sized_uint(ar, value_size)?,
+            "encoded char",
+        )?),
         VT_INT => EncodedValue::Int(read_sized_int(ar, value_size)?),
         VT_LONG => EncodedValue::Long(read_sized_long(ar, value_size)?),
         VT_FLOAT => {
@@ -968,10 +994,22 @@ fn read_encoded_value(ar: &mut R) -> Result<EncodedValue, String> {
             EncodedValue::Double(f64::from_bits(read_sized_right_long(ar, value_size)? as u64))
         }
         VT_STRING => EncodedValue::String(read_sized_uint(ar, value_size)?),
-        VT_TYPE => EncodedValue::Type(read_sized_uint(ar, value_size)? as u16),
-        VT_FIELD => EncodedValue::Field(read_sized_uint(ar, value_size)? as u16),
-        VT_METHOD => EncodedValue::Method(read_sized_uint(ar, value_size)? as u16),
-        VT_ENUM => EncodedValue::Enum(read_sized_uint(ar, value_size)? as u16),
+        VT_TYPE => EncodedValue::Type(u16_from_u32(
+            read_sized_uint(ar, value_size)?,
+            "encoded type",
+        )?),
+        VT_FIELD => EncodedValue::Field(u16_from_u32(
+            read_sized_uint(ar, value_size)?,
+            "encoded field",
+        )?),
+        VT_METHOD => EncodedValue::Method(u16_from_u32(
+            read_sized_uint(ar, value_size)?,
+            "encoded method",
+        )?),
+        VT_ENUM => EncodedValue::Enum(u16_from_u32(
+            read_sized_uint(ar, value_size)?,
+            "encoded enum",
+        )?),
         VT_ARRAY => {
             let size = ar.uleb()?;
             let mut out = Vec::with_capacity(size as usize);
@@ -983,8 +1021,14 @@ fn read_encoded_value(ar: &mut R) -> Result<EncodedValue, String> {
         VT_ANNOTATION => EncodedValue::Annotation(read_encoded_annotation(ar)?),
         VT_NULL => EncodedValue::Null,
         VT_BOOLEAN => EncodedValue::Boolean(value_arg == 1),
-        VT_METHOD_HANDLE => EncodedValue::MethodHandle(read_sized_uint(ar, value_size)? as u16),
-        VT_METHOD_TYPE => EncodedValue::MethodProto(read_sized_uint(ar, value_size)? as u16),
+        VT_METHOD_HANDLE => EncodedValue::MethodHandle(u16_from_u32(
+            read_sized_uint(ar, value_size)?,
+            "encoded method handle",
+        )?),
+        VT_METHOD_TYPE => EncodedValue::MethodProto(u16_from_u32(
+            read_sized_uint(ar, value_size)?,
+            "encoded method proto",
+        )?),
         _ => return Err(format!("Invalid encoded_value type: 0x{:x}", value_type)),
     })
 }

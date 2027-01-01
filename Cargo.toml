@@ -8,5 +8,5 @@ name = "apktool"
 path = "src/main.rs"
 
 [dependencies]
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
 png = "0.17"

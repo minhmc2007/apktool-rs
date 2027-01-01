@@ -5,9 +5,7 @@ use apktool_rs::dex::opcodes::opcode_for_version;
 
 #[test]
 fn decode_instructions() {
-    let Some(d) = common::sample_dex() else {
-        return;
-    };
+    let d = common::sample_dex();
     let mut methods = 0usize;
     let mut total_insns = 0usize;
     for cd in &d.class_defs {

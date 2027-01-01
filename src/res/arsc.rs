@@ -2,6 +2,7 @@ use crate::cursor::Cursor;
 use crate::res::stringpool::StringPool;
 use crate::res::table::*;
 use crate::res::values::*;
+use std::collections::HashMap;
 pub const RES_NULL_TYPE: u16 = 0x0000;
 pub const RES_STRING_POOL_TYPE: u16 = 0x0001;
 pub const RES_TABLE_TYPE: u16 = 0x0002;
@@ -13,6 +14,8 @@ pub const RES_TABLE_LIBRARY_TYPE: u16 = 0x0203;
 pub const RES_TABLE_OVERLAYABLE_TYPE: u16 = 0x0204;
 pub const RES_TABLE_OVERLAYABLE_POLICY_TYPE: u16 = 0x0205;
 pub const RES_TABLE_STAGED_ALIAS_TYPE: u16 = 0x0206;
+pub const RES_TABLE_FLAGGED_TYPE: u16 = 0x0207;
+pub const RES_TABLE_FLAG_LIST_TYPE: u16 = 0x0208;
 const NO_ENTRY: u32 = 0xFFFFFFFF;
 const NO_ENTRY_OFFSET16: u32 = 0xFFFF;
 const TYPE_FLAG_SPARSE: u32 = 0x01;
@@ -137,6 +140,7 @@ pub struct ArscParser {
     invalid_configs: Vec<String>,
     has_sparse: bool,
     has_compact: bool,
+    flag_map: Option<HashMap<u32, String>>,
 }
 impl ArscParser {
     pub fn new(keep_broken: bool, allow_dummy_specs: bool) -> ArscParser {
@@ -148,6 +152,7 @@ impl ArscParser {
             invalid_configs: Vec::new(),
             has_sparse: false,
             has_compact: false,
+            flag_map: None,
         }
     }
     pub fn parse(&mut self, data: &[u8]) -> Result<(), String> {
@@ -163,6 +168,11 @@ impl ArscParser {
         parser.stream().read_u32().map_err(|e| e.to_string())?;
         self.parse_table(&mut parser, data)?;
         Ok(())
+    }
+    pub fn flags(&self) -> Option<Vec<String>> {
+        self.flag_map
+            .as_ref()
+            .map(|m| m.values().cloned().collect())
     }
     fn parse_table(&mut self, parser: &mut ChunkParser, data: &[u8]) -> Result<(), String> {
         self.skip_unread_header(parser);
@@ -190,6 +200,9 @@ impl ArscParser {
                         sub.skip_chunk();
                     }
                 }
+                RES_TABLE_FLAG_LIST_TYPE => {
+                    self.parse_flag_list(&mut sub, value_pool.as_ref())?;
+                }
                 RES_TABLE_PACKAGE_TYPE => {
                     let tp = type_pool.take();
                     let kp = key_pool.take();
@@ -202,6 +215,31 @@ impl ArscParser {
         }
         self.table.has_sparse = self.has_sparse;
         self.table.has_compact = self.has_compact;
+        Ok(())
+    }
+    fn parse_flag_list(
+        &mut self,
+        parser: &mut ChunkParser,
+        value_pool: Option<&StringPool>,
+    ) -> Result<(), String> {
+        let count = parser.data_size() / 4;
+        if count == 0 {
+            return Ok(());
+        }
+        if self.flag_map.is_some() {
+            parser.skip_chunk();
+            return Ok(());
+        }
+        let vp = value_pool.ok_or("Missing value string pool.")?;
+        self.skip_unread_header(parser);
+        let mut map = HashMap::new();
+        for _ in 0..count {
+            let idx = parser.read_u32()?;
+            if let Some(name) = vp.get_string(idx as i64) {
+                map.insert(idx, name.to_string());
+            }
+        }
+        self.flag_map = Some(map);
         Ok(())
     }
     fn parse_package(
@@ -305,7 +343,51 @@ impl ArscParser {
                         &mut missing_specs,
                         &mut has_sparse,
                         &mut has_compact,
+                        None,
                     )?;
+                }
+                RES_TABLE_FLAGGED_TYPE => {
+                    let flag_name_index = sub.read_u32()?;
+                    let negated = sub.read_u8()? != 0;
+                    sub.skip(3)?;
+                    self.skip_unread_header(&mut sub);
+                    let flag_name = self
+                        .flag_map
+                        .as_ref()
+                        .and_then(|m| m.get(&flag_name_index))
+                        .cloned();
+                    let Some(flag_name) = flag_name else {
+                        sub.skip_chunk();
+                        continue;
+                    };
+                    let flag = (flag_name, negated);
+                    let vp_ref: Option<&StringPool> = match (&value_pool, &value_pool_owned) {
+                        (Some(v), _) => Some(*v),
+                        (None, Some(o)) => Some(o),
+                        (None, None) => None,
+                    };
+                    let inner_limit = sub.chunk_end();
+                    let mut inner = ChunkParser::new(data, inner_limit);
+                    inner.stream().jump_to(sub.position());
+                    while inner.next() {
+                        if inner.chunk_type() == RES_TABLE_TYPE_TYPE {
+                            self.parse_type(
+                                &mut inner,
+                                group_index,
+                                vp_ref,
+                                type_pool.as_ref(),
+                                key_pool.as_ref(),
+                                type_id_offset,
+                                &mut invalid_configs,
+                                &mut missing_specs,
+                                &mut has_sparse,
+                                &mut has_compact,
+                                Some(flag.clone()),
+                            )?;
+                        } else {
+                            inner.skip_chunk();
+                        }
+                    }
                 }
                 RES_TABLE_LIBRARY_TYPE => {
                     let count = sub.read_u32()? as usize;
@@ -401,6 +483,7 @@ impl ArscParser {
         missing_specs: &mut Vec<u32>,
         has_sparse: &mut bool,
         has_compact: &mut bool,
+        flag: Option<(String, bool)>,
     ) -> Result<(), String> {
         let tp = type_pool.ok_or("Missing type string pool.")?;
         let kp = key_pool.ok_or("Missing key string pool")?;
@@ -409,7 +492,7 @@ impl ArscParser {
         let flags = c.read_u8().map_err(|e| e.to_string())? as u32;
         c.skip(2).map_err(|e| e.to_string())?;
         let entry_count = c.read_u32().map_err(|e| e.to_string())? as usize;
-        let entries_start = c.read_u32().map_err(|e| e.to_string())? as i64;
+        let entries_start = c.read_i32().map_err(|e| e.to_string())? as i64;
         let config = parse_config(c).map_err(|e| e.to_string())?;
         self.skip_unread_header(parser);
         let (gi, pi) = group_index;
@@ -435,7 +518,7 @@ impl ArscParser {
             *has_sparse = true;
         }
         let qualifiers = config.qualifiers.clone();
-        let mut entry_offsets: Vec<(u32, u32)> = Vec::with_capacity(entry_count.min(1024));
+        let mut packed: Vec<(i64, u32)> = Vec::with_capacity(entry_count.min(1024));
         for i in 0..entry_count {
             let (index, offset) = if is_sparse {
                 let index = parser.read_u16()? as u32;
@@ -456,54 +539,74 @@ impl ArscParser {
                     (index, offset)
                 }
             };
-            entry_offsets.push((index, offset));
-        }
-        let chunk_start = parser.chunk_start() as i64;
-        let chunk_end = parser.chunk_end() as i64;
-        for (index, offset) in entry_offsets {
             if offset == NO_ENTRY {
                 if add_entries && !pkg.has_entry_spec(id, index, group_id) {
-                    missing_specs.push(res_id_of(group_id, id, index));
+                    let res_id = res_id_of(group_id, id, index);
+                    if !missing_specs.contains(&res_id) {
+                        missing_specs.push(res_id);
+                    }
                 }
                 continue;
             }
-            let entry_start = chunk_start + entries_start + offset as i64;
+            let packed_key = ((offset as i32 as i64) << 32) | (index as i64);
+            packed.push((packed_key, index));
+        }
+        packed.sort_by_key(|&(key, _)| key);
+        let chunk_start = parser.chunk_start() as i64;
+        let chunk_end = parser.chunk_end() as i64;
+        let mut i = 0usize;
+        while i < packed.len() {
+            let offset = (packed[i].0 >> 32) as i32 as i64;
+            let mut group_end = i + 1;
+            while group_end < packed.len() && (packed[group_end].0 >> 32) == (packed[i].0 >> 32) {
+                group_end += 1;
+            }
+            let entry_start = chunk_start + entries_start + offset;
             if entry_start >= chunk_end {
                 break;
             }
             parser.jump_to(entry_start as u64);
-            let entry = parse_entry(parser.stream(), value_pool, &type_name, group_id)?;
-            let (key, value, is_compact) = match entry {
-                Some(kv) => kv,
-                None => {
-                    if add_entries && !pkg.has_entry_spec(id, index, group_id) {
-                        missing_specs.push(res_id_of(group_id, id, index));
-                    }
-                    continue;
-                }
+            let parsed = parse_entry(parser.stream(), value_pool, &type_name, group_id)?;
+            let (key, value, is_compact) = match parsed {
+                Some((key, value, is_compact)) => (key, value, is_compact),
+                None => (0, None, false),
             };
             if is_compact {
                 *has_compact = true;
             }
-            if add_entries {
-                let res_id = res_id_of(group_id, id, index);
-                if !pkg.entries.contains_key(&(res_id, qualifiers.clone())) {
-                    if !pkg.has_entry_spec(id, index, group_id) {
-                        let name = kp.get_string(key as i64).unwrap_or_default();
-                        pkg.add_entry_spec(group_id, id, index, &name)?;
-                        missing_specs.retain(|&r| r != res_id);
-                    }
-                    pkg.add_type(id, &qualifiers);
-                    let v = match &value {
-                        Some(v) => v.clone(),
-                        None => ResValue::Primitive {
-                            vtype: TYPE_NULL,
-                            data: DATA_NULL_UNDEFINED,
-                        },
-                    };
-                    pkg.add_entry(group_id, id, index, &qualifiers, v)?;
-                }
+            if !add_entries {
+                i = group_end;
+                continue;
             }
+            for j in i..group_end {
+                let index = packed[j].1;
+                let res_id = res_id_of(group_id, id, index);
+                let Some(value) = &value else {
+                    if !pkg.has_entry_spec(id, index, group_id) && !missing_specs.contains(&res_id)
+                    {
+                        missing_specs.push(res_id);
+                    }
+                    continue;
+                };
+                if pkg.has_entry_with_flag(group_id, id, index, &qualifiers, flag.as_ref()) {
+                    continue;
+                }
+                if !pkg.has_entry_spec(id, index, group_id) {
+                    let name = kp.get_string(key as i64).unwrap_or_default();
+                    pkg.add_entry_spec(group_id, id, index, &name)?;
+                    missing_specs.retain(|&r| r != res_id);
+                }
+                pkg.add_type(id, &qualifiers);
+                pkg.add_entry_with_flag(
+                    group_id,
+                    id,
+                    index,
+                    &qualifiers,
+                    value.clone(),
+                    flag.clone(),
+                )?;
+            }
+            i = group_end;
         }
         Ok(())
     }
@@ -777,6 +880,11 @@ fn parse_item_typed(
     data: i32,
     group_id: u8,
 ) -> Result<Option<ResValue>, String> {
+    if type_name == "id"
+        && (data == 0 || (vtype != TYPE_REFERENCE && vtype != TYPE_DYNAMIC_REFERENCE))
+    {
+        return Ok(Some(ResValue::CustomId));
+    }
     if vtype == TYPE_STRING {
         let pool = value_pool.ok_or("Missing value string pool.")?;
         let text = match pool.get_text(data as i64) {
@@ -791,5 +899,5 @@ fn parse_item_typed(
         }
         return Ok(Some(ResValue::Str { text }));
     }
-    Ok(Some(ResValue::parse_item(group_id, vtype, data)))
+    Ok(ResValue::parse_item(group_id, vtype, data))
 }

@@ -31,6 +31,7 @@ impl ZipFile {
         let entry = self
             .entries
             .iter()
+            .rev()
             .find(|e| e.name == name)
             .ok_or_else(|| {
                 io::Error::new(
@@ -64,13 +65,28 @@ impl ZipFile {
         let comp_len = usize::try_from(entry.comp_size).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "compressed size out of bounds")
         })?;
-        let comp = c.read_bytes(comp_len)?.to_vec();
+        let comp = c.read_bytes(comp_len)?;
         match entry.method {
-            0 => Ok(comp),
+            0 => {
+                if comp.len() as u64 != entry.uncomp_size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "stored entry size mismatch",
+                    ));
+                }
+                Ok(comp.to_vec())
+            }
             8 => {
                 let mut out = Vec::new();
-                let mut decoder = flate2::read::DeflateDecoder::new(&comp[..]);
-                decoder.read_to_end(&mut out)?;
+                let decoder = flate2::read::DeflateDecoder::new(comp);
+                let mut limited = decoder.take(entry.uncomp_size.saturating_add(1));
+                limited.read_to_end(&mut out)?;
+                if out.len() as u64 != entry.uncomp_size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "deflated entry size mismatch",
+                    ));
+                }
                 Ok(out)
             }
             m => Err(io::Error::new(
@@ -130,14 +146,16 @@ fn parse_central_directory(data: &[u8]) -> io::Result<Vec<ZipEntry>> {
                 break;
             }
             if id == 0x0001 {
+                let payload = ec.read_bytes(size)?;
+                let mut zc = Cursor::new(payload);
                 if uncomp_size == 0xFFFFFFFF {
-                    uncomp_size = read_zip64_u64(&mut ec)?;
+                    uncomp_size = read_zip64_u64(&mut zc)?;
                 }
                 if comp_size == 0xFFFFFFFF {
-                    comp_size = read_zip64_u64(&mut ec)?;
+                    comp_size = read_zip64_u64(&mut zc)?;
                 }
                 if local_offset == 0xFFFFFFFF {
-                    local_offset = read_zip64_u64(&mut ec)?;
+                    local_offset = read_zip64_u64(&mut zc)?;
                 }
             } else {
                 ec.skip_io(size)?;
@@ -158,13 +176,9 @@ struct Eocd {
     cd_offset: u64,
 }
 fn read_zip64_u64(c: &mut Cursor) -> io::Result<u64> {
-    if c.available() >= 8 {
-        let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(c.read_bytes(8)?);
-        Ok(u64::from_le_bytes(bytes))
-    } else {
-        Ok(c.read_u32()? as u64)
-    }
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(c.read_bytes(8)?);
+    Ok(u64::from_le_bytes(bytes))
 }
 fn find_eocd(data: &[u8]) -> Option<Eocd> {
     if data.len() < 22 {
@@ -176,7 +190,7 @@ fn find_eocd(data: &[u8]) -> Option<Eocd> {
         let sig = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
         if sig == 0x06054b50 {
             let comment_len = u16::from_le_bytes([data[i + 20], data[i + 21]]) as usize;
-            if i + 22 + comment_len <= data.len() {
+            if i + 22 + comment_len == data.len() {
                 let mut c = Cursor::new(data);
                 c.jump_to(i as u64 + 4);
                 c.read_u16().ok()?;

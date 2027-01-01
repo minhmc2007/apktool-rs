@@ -1,11 +1,10 @@
 use crate::res::arsc::ArscParser;
-use crate::res::axml::{AxmlDecoder, EventHandler, HandlerEvent};
+use crate::res::axml::{AxmlDecoder, EventHandler};
 use crate::res::serializer::ResXmlSerializer;
 use crate::res::table::*;
 use crate::res::values::*;
-use crate::res::xmltext;
 use crate::zip::ZipFile;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 #[derive(Clone)]
 pub struct DecodeConfig {
@@ -39,13 +38,9 @@ impl DecodeConfig {
 pub struct ApkInfoState {
     pub uses_framework_ids: Vec<u8>,
     pub frame_tag: Option<String>,
+    pub uses_library: Vec<String>,
     pub package_name: Option<String>,
     pub package_id: Option<u8>,
-    pub package_original: Option<String>,
-    pub package_renamed: Option<String>,
-    pub is_framework_apk: bool,
-    pub shared_library: bool,
-    pub sparse_resources: bool,
     pub sparse_entries: bool,
     pub compact_entries: bool,
     pub keep_raw_values: bool,
@@ -54,20 +49,16 @@ pub struct ApkInfoState {
     pub max_sdk_version: Option<String>,
     pub version_code: Option<i32>,
     pub version_name: Option<String>,
-    pub feature_flags: Vec<(String, bool)>,
+    pub feature_flags: BTreeSet<String>,
 }
 impl ApkInfoState {
     pub fn new() -> ApkInfoState {
         ApkInfoState {
             uses_framework_ids: Vec::new(),
             frame_tag: None,
+            uses_library: Vec::new(),
             package_name: None,
             package_id: None,
-            package_original: None,
-            package_renamed: None,
-            is_framework_apk: false,
-            shared_library: false,
-            sparse_resources: false,
             sparse_entries: false,
             compact_entries: false,
             keep_raw_values: false,
@@ -76,7 +67,7 @@ impl ApkInfoState {
             max_sdk_version: None,
             version_code: None,
             version_name: None,
-            feature_flags: Vec::new(),
+            feature_flags: BTreeSet::new(),
         }
     }
 }
@@ -112,11 +103,13 @@ impl<'a> ResDecoder<'a> {
         let greedy = self.config.is_decode_resolve_greedy();
         let mut parser = ArscParser::new(keep_broken, greedy);
         parser.parse(&arsc)?;
+        let flags = parser.flags();
         self.table = parser.table;
         self.info.sparse_entries = self.table.has_sparse;
         self.info.compact_entries = self.table.has_compact;
-        self.info.sparse_resources = self.table.sparse_resources;
-        self.info.shared_library = self.table.shared_library;
+        if let Some(flags) = flags {
+            self.info.feature_flags.extend(flags);
+        }
         if self.table.package_groups.is_empty() {
             let gi = self.table.add_package_group(0, "".to_string(), false)?;
             self.table.main_group = Some(gi);
@@ -156,8 +149,8 @@ impl<'a> ResDecoder<'a> {
             self.table.package_groups[gi] = g;
         }
         self.framework_loaded = true;
-        if !self.info.uses_framework_ids.contains(&SYS_PACKAGE_ID) {
-            self.info.uses_framework_ids.push(SYS_PACKAGE_ID);
+        if !self.table.frame_package_ids.contains(&SYS_PACKAGE_ID) {
+            self.table.frame_package_ids.push(SYS_PACKAGE_ID);
         }
         Ok(())
     }
@@ -283,13 +276,18 @@ impl<'a> ResDecoder<'a> {
         let _ = pkg.add_entry_spec(group_id, type_id, entry_id, &name);
         let _ = pkg.add_entry(group_id, type_id, entry_id, "", value);
     }
+    fn apply_pending_attr_mutations(&mut self) {
+        for (name_id, value_type) in crate::res::axml::take_pending_attr_mutations() {
+            self.table.add_value_type_to_attr(name_id, value_type);
+        }
+    }
     fn decode_file_resources(&mut self) -> Result<(), String> {
         let gi = match self.table.main_group {
             Some(gi) => gi,
             None => return Ok(()),
         };
         let group_id = self.table.package_groups[gi].id;
-        let entries: Vec<(u32, String, String, ResValue)> = {
+        let entries: Vec<(u32, String, String, Option<(String, bool)>, ResValue)> = {
             let group = &self.table.package_groups[gi];
             let app_pkg = group.base();
             let list: Vec<&ResEntry> = if group_id == SYS_PACKAGE_ID {
@@ -305,15 +303,24 @@ impl<'a> ResDecoder<'a> {
                         .get(&e.type_id)
                         .map(|t| t.name.clone())
                         .unwrap_or_default();
-                    (e.res_id, type_name, e.qualifiers.clone(), e.value.clone())
+                    (
+                        e.res_id,
+                        type_name,
+                        e.qualifiers.clone(),
+                        e.flag.clone(),
+                        e.value.clone(),
+                    )
                 })
                 .collect()
         };
-        for (res_id, type_name, qualifiers, value) in entries {
+        for (res_id, type_name, qualifiers, flag, value) in entries {
             if let ResValue::FileRef { path } = value {
                 if !self.zip.contains(&path) {
                     let pkg = self.table.package_groups[gi].base_mut();
-                    if let Some(entry) = pkg.entries.get_mut(&(res_id, qualifiers.clone())) {
+                    if let Some(entry) =
+                        pkg.entries
+                            .get_mut(&(res_id, qualifiers.clone(), flag.clone()))
+                    {
                         entry.value = ResValue::Str {
                             text: crate::res::stringpool::Text::Raw(path.clone()),
                         };
@@ -363,13 +370,23 @@ impl<'a> ResDecoder<'a> {
                 match decoder_type {
                     "xml" => {
                         let mut serial = ResXmlSerializer::new(true);
-                        let mut dec = AxmlDecoder::new(
-                            &self.table,
-                            self.config.ignore_raw_values,
-                            self.config.is_decode_resolve_lazy(),
-                        );
-                        match dec.decode(&data, &mut serial, None) {
+                        let mut handler = ResXmlHandler::new();
+                        let ignore_raw_values = self.config.ignore_raw_values;
+                        let skip_unresolved = self.config.is_decode_resolve_lazy();
+                        let result = {
+                            let mut dec = AxmlDecoder::new(
+                                &mut self.table,
+                                ignore_raw_values,
+                                skip_unresolved,
+                            );
+                            dec.decode(&data, &mut serial, Some(&mut handler))
+                        };
+                        self.apply_pending_attr_mutations();
+                        match result {
                             Ok(_) => {
+                                self.info
+                                    .feature_flags
+                                    .extend(handler.feature_flags.iter().cloned());
                                 let _ = std::fs::write(&out_path, serial.result().as_bytes());
                             }
                             Err(_) => {
@@ -406,8 +423,12 @@ impl<'a> ResDecoder<'a> {
         } else {
             app_pkg.list_entries()
         };
-        let mut entries_map: HashMap<(String, String), Vec<(u32, String, String, ResValue)>> =
-            HashMap::new();
+        let mut entries_map: HashMap<
+            (String, String),
+            Vec<(u32, String, String, ResValue, Option<String>)>,
+        > = HashMap::new();
+        let mut needs_namespace: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         for entry in list {
             let is_serializable = match &entry.value {
                 ResValue::FileRef { .. } => false,
@@ -422,48 +443,29 @@ impl<'a> ResDecoder<'a> {
                 .get(&entry.type_id)
                 .map(|t| t.name.clone())
                 .unwrap_or_default();
-            let name = match group.get_entry_spec(entry.type_id, entry.id) {
+            let name = match self.table.resolve_spec(entry.res_id) {
                 Some(spec) => spec.name.clone(),
-                None => match self.table.resolve_spec(entry.res_id) {
-                    Some(spec) => spec.name.clone(),
-                    None => continue,
-                },
+                None => continue,
             };
+            let feature_flag = entry.flag.as_ref().map(|(flag_name, negated)| {
+                if *negated {
+                    format!("!{}", flag_name)
+                } else {
+                    flag_name.clone()
+                }
+            });
             let key = (type_name.clone(), entry.qualifiers.clone());
+            if entry.flag.is_some() {
+                needs_namespace.insert(key.clone());
+            }
             entries_map.entry(key).or_default().push((
                 entry.res_id,
                 type_name,
                 name,
                 entry.value.clone(),
+                feature_flag,
             ));
         }
-        let all_entries: Vec<(u32, ResValue)> = self.table.package_groups[gi]
-            .list_entries()
-            .iter()
-            .map(|e| (e.res_id, e.value.clone()))
-            .collect();
-        {
-            let pkg = self.table.package_groups[gi].base_mut();
-            for (_, value) in &all_entries {
-                if let ResValue::Bag(BagValue::Attr(attr)) = value {
-                    for sym in &attr.symbols {
-                        let mut id = sym.key_id;
-                        if pkg_of(id) == 0 && sym.group_id != 0 {
-                            id = ((sym.group_id as u32) << 24) | (id & 0x00FF_FFFF);
-                        }
-                        pkg.synthesized.insert(id);
-                    }
-                }
-            }
-        }
-        let mut spec_rank: HashMap<u32, usize> = HashMap::new();
-        {
-            let pkg = self.table.package_groups[gi].base();
-            for (rank, spec) in pkg.list_entry_specs().iter().enumerate() {
-                spec_rank.insert(spec.res_id, rank);
-            }
-        }
-        let synthesized = self.table.package_groups[gi].base().synthesized.clone();
         let mut keys: Vec<(String, String)> = entries_map.keys().cloned().collect();
         keys.sort();
         for key in keys {
@@ -471,8 +473,7 @@ impl<'a> ResDecoder<'a> {
                 continue;
             };
             let (type_name, qualifiers) = &key;
-            entries.retain(|(id, ..)| !synthesized.contains(id));
-            entries.sort_by_key(|(id, ..)| (spec_rank.get(id).copied().unwrap_or(usize::MAX), *id));
+            entries.sort_by_key(|(id, ..)| *id);
             let file_stem = if type_name.ends_with('s') {
                 type_name.clone()
             } else if type_name == "^attr-private" {
@@ -488,12 +489,16 @@ impl<'a> ResDecoder<'a> {
             let mut serial = ResXmlSerializer::new(false);
             serial.set_output();
             serial.start_document();
+            if needs_namespace.contains(&key) {
+                serial.set_prefix("android", crate::res::axml::ANDROID_RES_NS);
+            }
             serial.start_tag(None, "resources");
-            for (res_id, type_name, entry_name, value) in &entries {
+            for (res_id, type_name, entry_name, value, feature_flag) in &entries {
                 let ctx = EntryCtx {
                     type_name: type_name.clone(),
                     entry_name: entry_name.clone(),
                     res_id: *res_id,
+                    feature_flag: feature_flag.clone(),
                 };
                 match value {
                     ResValue::Bag(bag) => {
@@ -504,9 +509,7 @@ impl<'a> ResDecoder<'a> {
             }
             serial.end_tag(None, "resources");
             serial.end_document();
-            let mut text = serial.result().to_string();
-            text.push('\n');
-            let _ = std::fs::write(&out_path, text.as_bytes());
+            let _ = std::fs::write(&out_path, serial.result().as_bytes());
         }
         Ok(())
     }
@@ -517,7 +520,7 @@ impl<'a> ResDecoder<'a> {
         };
         let group = &self.table.package_groups[gi];
         let app_pkg = group.base();
-        let specs: Vec<(u32, String, String)> = app_pkg
+        let mut specs: Vec<(u32, String, String)> = app_pkg
             .list_entry_specs()
             .iter()
             .map(|spec| {
@@ -529,6 +532,7 @@ impl<'a> ResDecoder<'a> {
                 (spec.res_id, type_name, spec.name.clone())
             })
             .collect();
+        specs.sort_by_key(|(res_id, ..)| *res_id);
         let out_path = self.out_dir.join("res/values/public.xml");
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -722,22 +726,24 @@ impl<'a> ResDecoder<'a> {
         if refs.iter().any(|&id| pkg_of(id) == SYS_PACKAGE_ID) {
             self.ensure_framework()?;
         }
-        let mut handler = ManifestHandler::new();
-        handler.hide_sdk_info = !self.config.analysis_mode;
+        let mut handler = ManifestHandler::new(self.config.analysis_mode);
         let mut serial = ResXmlSerializer::new(true);
+        let ignore_raw_values = self.config.ignore_raw_values;
+        let skip_unresolved = self.config.is_decode_resolve_lazy();
         let result = {
-            let mut dec = AxmlDecoder::new(
-                &self.table,
-                self.config.ignore_raw_values,
-                self.config.is_decode_resolve_lazy(),
-            );
-            dec.decode(&data, &mut serial, Some(&mut handler))?
+            let mut dec = AxmlDecoder::new(&mut self.table, ignore_raw_values, skip_unresolved);
+            dec.decode(&data, &mut serial, Some(&mut handler))
         };
+        self.apply_pending_attr_mutations();
+        let result = result?;
         let manifest_path = self.out_dir.join("AndroidManifest.xml");
         let _ = std::fs::write(&manifest_path, serial.result().as_bytes());
-        if result.has_raw_values {
+        if result.has_raw_values && !self.config.ignore_raw_values {
             self.info.keep_raw_values = true;
         }
+        self.info
+            .feature_flags
+            .extend(handler.feature_flags.iter().cloned());
         self.info.version_code = handler.version_code;
         self.info.version_name = handler.version_name;
         self.info.min_sdk_version = handler.min_sdk;
@@ -747,108 +753,86 @@ impl<'a> ResDecoder<'a> {
         if let Some(gi) = self.table.main_group {
             let group = &self.table.package_groups[gi];
             self.info.package_id = Some(group.id);
-            self.info.is_framework_apk = group.id < 64;
             let resources_package = group.name.clone();
-            let manifest_package = self.info.package_name.clone();
-            self.info.package_original = if resources_package.is_empty() {
-                None
-            } else {
-                Some(resources_package.clone())
-            };
-            self.info.package_renamed = manifest_package.clone();
-            if !resources_package.is_empty()
-                && Some(&resources_package) != manifest_package.as_ref()
-            {
+            let manifest_package = self.info.package_name.take();
+            if manifest_package.as_deref() != Some(resources_package.as_str()) {
                 self.info.package_name = Some(resources_package);
             } else {
                 self.info.package_name = None;
             }
             let min = self.info.min_sdk_version.clone();
-            if let Some(min) = min {
-                if min.contains('@') {
-                    if let Some(v) =
-                        self.pull_value_from("res/values/integers.xml", "integer", &min)
-                    {
-                        self.info.min_sdk_version = Some(v);
-                    }
+            if let Some(v) = min {
+                if let Some(resolved) =
+                    self.pull_value_from("res/values/integers.xml", "integer", &v)
+                {
+                    self.info.min_sdk_version = Some(resolved);
                 }
             }
             let target = self.info.target_sdk_version.clone();
-            if let Some(target) = target {
-                if target.contains('@') {
-                    if let Some(v) =
-                        self.pull_value_from("res/values/integers.xml", "integer", &target)
-                    {
-                        self.info.target_sdk_version = Some(v);
-                    }
+            if let Some(v) = target {
+                if let Some(resolved) =
+                    self.pull_value_from("res/values/integers.xml", "integer", &v)
+                {
+                    self.info.target_sdk_version = Some(resolved);
                 }
             }
             let max = self.info.max_sdk_version.clone();
-            if let Some(max) = max {
-                if max.contains('@') {
-                    if let Some(v) =
-                        self.pull_value_from("res/values/integers.xml", "integer", &max)
-                    {
-                        self.info.max_sdk_version = Some(v);
-                    }
+            if let Some(v) = max {
+                if let Some(resolved) =
+                    self.pull_value_from("res/values/integers.xml", "integer", &v)
+                {
+                    self.info.max_sdk_version = Some(resolved);
                 }
             }
             let version_name = self.info.version_name.clone();
             if let Some(vn) = version_name {
-                if vn.contains('@') {
-                    if let Some(v) = self.pull_value_from("res/values/strings.xml", "string", &vn) {
-                        self.info.version_name = Some(v);
-                    }
+                if let Some(resolved) =
+                    self.pull_value_from("res/values/strings.xml", "string", &vn)
+                {
+                    self.info.version_name = Some(resolved);
                 }
             }
-            let mut frame_ids: Vec<u8> = self.table.frame_package_ids.clone();
-            frame_ids.sort();
-            for id in frame_ids {
-                if !self.info.uses_framework_ids.contains(&id) {
-                    self.info.uses_framework_ids.push(id);
-                }
-            }
-            if !self.info.uses_framework_ids.is_empty() {
+            let mut frame_ids = self.table.frame_package_ids.clone();
+            if !frame_ids.is_empty() {
+                frame_ids.sort();
+                self.info.uses_framework_ids = frame_ids;
                 self.info.frame_tag = self.config.frame_tag.clone();
             }
-        }
-        if !self.config.analysis_mode {
-            let xml = match std::fs::read_to_string(&manifest_path) {
-                Ok(x) => x,
-                Err(_) => return Ok(()),
-            };
-            let mut doc = match xmltext::parse(&xml) {
-                Ok(d) => d,
-                Err(_) => return Ok(()),
-            };
-            let mut changed = false;
-            changed |= xmltext::remove_root_attr(&mut doc, "android:versionCode");
-            changed |= xmltext::remove_root_attr(&mut doc, "android:versionName");
-            if changed {
-                let mut out =
-                    String::from("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"no\"?>");
-                out.push_str(&xmltext::serialize(&doc));
-                let _ = std::fs::write(&manifest_path, out.as_bytes());
+            let mut lib_ids = self.table.lib_package_ids.clone();
+            if !lib_ids.is_empty() {
+                lib_ids.sort();
+                for id in lib_ids {
+                    let name = if id == group.id {
+                        group.name.clone()
+                    } else {
+                        self.table
+                            .dynamic_ref_table
+                            .iter()
+                            .find(|(i, _)| *i == id)
+                            .map(|(_, n)| n.clone())
+                            .unwrap_or_default()
+                    };
+                    self.info.uses_library.push(name);
+                }
             }
-        }
-        let xml = match std::fs::read_to_string(&manifest_path) {
-            Ok(x) => x,
-            Err(_) => return Ok(()),
-        };
-        for flag in xmltext::all_attr_values(&xml, "android:featureFlag") {
-            if let Some(flag) = flag.strip_prefix('!') {
-                self.info.feature_flags.push((flag.to_string(), false));
-            } else {
-                self.info.feature_flags.push((flag, true));
-            }
+        } else {
+            self.info.package_name = None;
         }
         Ok(())
     }
     fn pull_value_from(&self, rel: &str, tag: &str, key: &str) -> Option<String> {
         let path = self.out_dir.join(rel);
         let xml = std::fs::read_to_string(path).ok()?;
-        let key = key.replace(&format!("@{}/", tag), "");
-        xmltext::pull_value(&xml, tag, &key)
+        if key.is_empty() || !key.starts_with('@') {
+            return None;
+        }
+        let rest = &key[1..];
+        let slash = rest.find('/')?;
+        if &rest[..slash] != tag {
+            return None;
+        }
+        let name = &rest[slash + 1..];
+        crate::res::xmltext::pull_value(&xml, tag, name)
     }
 }
 fn fix_id(group_id: u8, id: u32) -> u32 {
@@ -907,19 +891,57 @@ fn policy_names(flags: u32) -> String {
     }
     out.join("|")
 }
+pub struct ResXmlHandler {
+    pub feature_flags: BTreeSet<String>,
+}
+impl ResXmlHandler {
+    pub fn new() -> ResXmlHandler {
+        ResXmlHandler {
+            feature_flags: BTreeSet::new(),
+        }
+    }
+}
+impl EventHandler for ResXmlHandler {
+    fn on_attribute(
+        &mut self,
+        _depth: usize,
+        _tag: &str,
+        ns: &str,
+        name: &str,
+        value: &str,
+    ) -> bool {
+        record_feature_flag(&mut self.feature_flags, ns, name, value);
+        false
+    }
+}
+fn record_feature_flag(flags: &mut BTreeSet<String>, ns: &str, name: &str, value: &str) {
+    if ns == crate::res::axml::ANDROID_RES_NS && name == "featureFlag" && !value.is_empty() {
+        let flag = if let Some(rest) = value.strip_prefix('!') {
+            if rest.is_empty() {
+                return;
+            }
+            rest
+        } else {
+            value
+        };
+        flags.insert(flag.to_string());
+    }
+}
 pub struct ManifestHandler {
-    hide_sdk_info: bool,
-    package_name: Option<String>,
-    version_code: Option<i32>,
-    version_name: Option<String>,
-    min_sdk: Option<String>,
-    target_sdk: Option<String>,
-    max_sdk: Option<String>,
+    analysis_mode: bool,
+    pub feature_flags: BTreeSet<String>,
+    pub package_name: Option<String>,
+    pub version_code: Option<i32>,
+    pub version_name: Option<String>,
+    pub min_sdk: Option<String>,
+    pub target_sdk: Option<String>,
+    pub max_sdk: Option<String>,
 }
 impl ManifestHandler {
-    fn new() -> ManifestHandler {
+    fn new(analysis_mode: bool) -> ManifestHandler {
         ManifestHandler {
-            hide_sdk_info: false,
+            analysis_mode,
+            feature_flags: BTreeSet::new(),
             package_name: None,
             version_code: None,
             version_name: None,
@@ -930,58 +952,57 @@ impl ManifestHandler {
     }
 }
 impl EventHandler for ManifestHandler {
-    fn on_event(&mut self, event: &HandlerEvent) -> bool {
-        match event {
-            HandlerEvent::StartTag { name, attrs } => match *name {
-                "manifest" => {
-                    for (ns, n, value) in attrs {
-                        if value.is_empty() {
-                            continue;
-                        }
-                        if ns.is_empty() {
-                            if n == "package" {
-                                self.package_name = Some(value.clone());
-                            }
-                        } else if ns == crate::res::axml::ANDROID_RES_NS {
-                            match n.as_str() {
-                                "versionCode" => {
-                                    self.version_code = value.parse::<i32>().ok();
-                                }
-                                "versionName" => {
-                                    self.version_name = Some(value.clone());
-                                }
-                                _ => {}
-                            }
-                        }
+    fn on_start_tag(
+        &mut self,
+        depth: usize,
+        name: &str,
+        attrs: &[(String, String, String)],
+    ) -> bool {
+        if depth == 2 && name == "uses-sdk" {
+            for (ns, n, value) in attrs {
+                if ns == crate::res::axml::ANDROID_RES_NS {
+                    match n.as_str() {
+                        "minSdkVersion" => self.min_sdk = Some(value.clone()),
+                        "targetSdkVersion" => self.target_sdk = Some(value.clone()),
+                        "maxSdkVersion" => self.max_sdk = Some(value.clone()),
+                        _ => {}
                     }
-                    false
                 }
-                "uses-sdk" => {
-                    for (ns, n, value) in attrs {
-                        if value.is_empty() {
-                            continue;
-                        }
-                        if ns == crate::res::axml::ANDROID_RES_NS {
-                            match n.as_str() {
-                                "minSdkVersion" => self.min_sdk = Some(value.clone()),
-                                "targetSdkVersion" => self.target_sdk = Some(value.clone()),
-                                "maxSdkVersion" => self.max_sdk = Some(value.clone()),
-                                _ => {}
-                            }
-                        }
+            }
+            if !self.analysis_mode {
+                return true;
+            }
+        }
+        false
+    }
+    fn on_attribute(&mut self, depth: usize, tag: &str, ns: &str, name: &str, value: &str) -> bool {
+        if depth == 1 && tag == "manifest" {
+            if ns.is_empty() {
+                if name == "package" {
+                    self.package_name = Some(value.to_string());
+                }
+            } else if ns == crate::res::axml::ANDROID_RES_NS {
+                if name == "versionCode" {
+                    self.version_code = value.parse::<i32>().ok();
+                    if !self.analysis_mode {
+                        return true;
                     }
-                    self.hide_sdk_info
-                }
-                _ => false,
-            },
-            HandlerEvent::EndTag { name } => {
-                if *name == "uses-sdk" && self.hide_sdk_info {
-                    true
-                } else {
-                    false
+                } else if name == "versionName" {
+                    self.version_name = Some(value.to_string());
+                    if !self.analysis_mode {
+                        return true;
+                    }
                 }
             }
         }
+        record_feature_flag(&mut self.feature_flags, ns, name, value);
+        false
+    }
+    fn on_end_tag(&mut self, depth: usize, name: &str) -> bool {
+        if depth == 2 && name == "uses-sdk" && !self.analysis_mode {
+            return true;
+        }
+        false
     }
 }
 pub fn framework_apk_path(frame_path: Option<&str>, tag: Option<&str>) -> Option<PathBuf> {

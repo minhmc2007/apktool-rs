@@ -359,16 +359,23 @@ pub fn normalize_format_specifiers(s: &str) -> String {
         return s.to_string();
     }
     let u = units(s);
+    let len = u.len();
     let mut out: Vec<u16> = Vec::new();
     let mut i = 0usize;
-    let mut count = 0;
+    let mut count = 0usize;
     for j in sequential {
-        let j = j + 1;
+        if j == len - 1 {
+            break;
+        }
+        if u[j + 1] == '<' as u16 {
+            continue;
+        }
+        let end = j + 1;
+        out.extend_from_slice(&u[i..end]);
         count += 1;
-        out.extend_from_slice(&u[i..j]);
         out.extend_from_slice(&units(&count.to_string()));
         out.push('$' as u16);
-        i = j;
+        i = end;
     }
     out.extend_from_slice(&u[i..]);
     units_to_string(&out)
@@ -380,29 +387,27 @@ pub fn find_format_specifiers(s: &str) -> (Vec<usize>, Vec<usize>) {
     let len = u.len();
     let mut j = 0usize;
     while j < len {
-        let mut i = j;
-        while i < len && u[i] != '%' as u16 {
-            i += 1;
-        }
-        if i == len {
+        let Some(rel) = u[j..].iter().position(|&c| c == '%' as u16) else {
             break;
-        }
+        };
+        let i = j + rel;
         j = i + 1;
         if j == len {
-            sequential.push(i.saturating_sub(1));
+            sequential.push(i);
             break;
         }
         let mut ch = u[j];
         j += 1;
-        if ch == '%' as u16 {
+        if ch == '%' as u16 || ch == 'n' as u16 {
             continue;
         }
         if (0x30..=0x39).contains(&(ch as u32)) && j < len {
-            ch = u[j];
-            j += 1;
-            while (0x30..=0x39).contains(&(ch as u32)) && j < len {
+            loop {
                 ch = u[j];
                 j += 1;
+                if !((0x30..=0x39).contains(&(ch as u32)) && j < len) {
+                    break;
+                }
             }
             if ch == '$' as u16 {
                 positional.push(i);
