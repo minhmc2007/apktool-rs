@@ -27,7 +27,7 @@ scripts/parity.sh sample.apk
 
 ## Benchmark
 
-Decoding `SecSettings.apk` (120.9 MB) with the Samsung OneUI framework:
+Decoding `SecSettings.apk` (120.9 MB) with the Samsung OneUI framework, run on a phone CPU (Samsung Exynos 1480):
 
 | Tool | Wall time |
 |---|---:|
