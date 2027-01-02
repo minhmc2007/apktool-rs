@@ -283,8 +283,14 @@ pub enum InsnData {
         elements: Vec<u8>,
     },
 }
+pub const SF_CLEAN_CLASS: u8 = 1;
+pub const SF_CLEAN_SIMPLE: u8 = 2;
+pub const SF_CLEAN_METHOD: u8 = 4;
+pub const SF_CLEAN_QUOTED: u8 = 8;
+pub const SF_CLEAN_TYPE: u8 = 16;
 pub struct Dex {
     pub strings: Vec<String>,
+    pub string_flags: Vec<u8>,
     pub type_ids: Vec<u32>,
     pub proto_ids: Vec<ProtoId>,
     pub field_ids: Vec<FieldId>,
@@ -297,6 +303,86 @@ pub struct Dex {
     pub utf16_overrides: std::collections::HashMap<u32, Vec<u16>>,
 }
 impl Dex {
+    pub fn compute_string_flags(strings: &[String]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(strings.len());
+        for s in strings {
+            let bytes = s.as_bytes();
+            let mut clean_simple = true;
+            let mut clean_class = !bytes.is_empty() && bytes[0] == b'L';
+            let mut clean_quoted = true;
+            for &b in bytes {
+                if !(b.is_ascii_alphanumeric() || matches!(b, b'$' | b'-' | b'_')) {
+                    clean_simple = false;
+                }
+                if clean_class
+                    && !(b.is_ascii_alphanumeric() || matches!(b, b'$' | b'-' | b'_' | b'/' | b';'))
+                {
+                    clean_class = false;
+                }
+                if !((0x20..0x7f).contains(&b) && b != b'\'' && b != b'"' && b != b'\\') {
+                    clean_quoted = false;
+                }
+            }
+            let mut clean_method = clean_simple;
+            if !clean_method {
+                clean_method = bytes.iter().all(|&b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'$' | b'-' | b'_' | b'<' | b'>')
+                });
+            }
+            let mut clean_type = false;
+            let mut ti = 0usize;
+            while ti < bytes.len() && bytes[ti] == b'[' {
+                ti += 1;
+            }
+            if ti < bytes.len() {
+                let rest = &bytes[ti..];
+                if rest.len() == 1
+                    && matches!(rest[0], b'V' | b'Z' | b'B' | b'S' | b'C' | b'I' | b'J' | b'F' | b'D')
+                {
+                    clean_type = true;
+                } else if rest[0] == b'L'
+                    && rest.iter().all(|&b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'$' | b'-' | b'_' | b'/' | b';')
+                    })
+                {
+                    clean_type = true;
+                }
+            }
+            let mut f = 0u8;
+            if clean_class {
+                f |= SF_CLEAN_CLASS;
+            }
+            if clean_simple {
+                f |= SF_CLEAN_SIMPLE;
+            }
+            if clean_method {
+                f |= SF_CLEAN_METHOD;
+            }
+            if clean_quoted {
+                f |= SF_CLEAN_QUOTED;
+            }
+            if clean_type {
+                f |= SF_CLEAN_TYPE;
+            }
+            out.push(f);
+        }
+        out
+    }
+    #[inline]
+    pub fn string_flag(&self, idx: u32, flag: u8) -> bool {
+        self.string_flags
+            .get(idx as usize)
+            .map(|&f| (f & flag) != 0)
+            .unwrap_or(false)
+    }
+    #[inline]
+    pub fn type_string(&self, idx: u16) -> Option<(u32, &str)> {
+        let sidx = *self.type_ids.get(idx as usize)?;
+        let s = self.strings.get(sidx as usize)?;
+        Some((sidx, s.as_str()))
+    }
     pub fn string_or_empty(&self, idx: u32) -> &str {
         self.strings
             .get(idx as usize)

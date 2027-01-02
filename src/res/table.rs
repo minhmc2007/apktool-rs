@@ -1,6 +1,10 @@
+use crate::fasthash::{FastMap, FastSet};
 use crate::res::stringpool::Text;
 use crate::res::values::{AttrKind, ResValue, Symbol};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+pub type EntryQualifiers = Arc<str>;
+pub type EntryFlag = (Arc<str>, bool);
 pub fn res_id_of(pkg: u8, type_id: u8, entry: u32) -> u32 {
     ((pkg as u32) << 24) | ((type_id as u32) << 16) | (entry & 0xFFFF)
 }
@@ -385,21 +389,32 @@ pub struct ResEntry {
     pub res_id: u32,
     pub type_id: u8,
     pub id: u32,
-    pub qualifiers: String,
+    pub qualifier_id: u32,
+    pub qualifiers: EntryQualifiers,
     pub value: ResValue,
-    pub flag: Option<(String, bool)>,
+    pub flag: Option<EntryFlag>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EntryKey {
+    pub res_id: u32,
+    pub qualifiers: u32,
+    pub flag: Option<u32>,
 }
 pub struct ResPackage {
     pub group_index: usize,
     pub index: usize,
     pub type_specs: BTreeMap<u8, ResTypeSpec>,
-    pub types: HashMap<(u8, String), ()>,
-    pub entry_specs: HashMap<u32, ResEntrySpec>,
+    pub types: FastSet<(u8, EntryQualifiers)>,
+    pub entry_specs: FastMap<u32, ResEntrySpec>,
     pub entry_spec_order: Vec<u32>,
-    pub synthesized: HashSet<u32>,
-    pub entries: HashMap<(u32, String, Option<(String, bool)>), ResEntry>,
-    pub name_registry: HashSet<String>,
-    pub aliases: HashMap<u32, u32>,
+    pub synthesized: FastSet<u32>,
+    pub entries: FastMap<EntryKey, ResEntry>,
+    qualifier_ids: FastMap<EntryQualifiers, u32>,
+    qualifier_values: Vec<EntryQualifiers>,
+    flag_ids: FastMap<EntryFlag, u32>,
+    flag_values: Vec<EntryFlag>,
+    pub name_registry: FastSet<String>,
+    pub aliases: FastMap<u32, u32>,
     pub overlayables: Vec<ResOverlayable>,
     pub overlayable_names: HashMap<String, usize>,
 }
@@ -409,22 +424,53 @@ impl ResPackage {
             group_index,
             index,
             type_specs: BTreeMap::new(),
-            types: HashMap::new(),
-            entry_specs: HashMap::new(),
+            types: FastSet::default(),
+            entry_specs: FastMap::default(),
             entry_spec_order: Vec::new(),
-            synthesized: HashSet::new(),
-            entries: HashMap::new(),
-            name_registry: HashSet::new(),
-            aliases: HashMap::new(),
+            synthesized: FastSet::default(),
+            entries: FastMap::default(),
+            qualifier_ids: FastMap::default(),
+            qualifier_values: Vec::new(),
+            flag_ids: FastMap::default(),
+            flag_values: Vec::new(),
+            name_registry: FastSet::default(),
+            aliases: FastMap::default(),
             overlayables: Vec::new(),
             overlayable_names: HashMap::new(),
         }
     }
     pub(crate) fn resolve_alias(&self, res_id: u32) -> u32 {
+        if self.aliases.is_empty() {
+            return res_id;
+        }
         *self.aliases.get(&res_id).unwrap_or(&res_id)
     }
+    pub(crate) fn intern_qualifier(&mut self, qualifiers: &EntryQualifiers) -> u32 {
+        if let Some(&id) = self.qualifier_ids.get(qualifiers) {
+            return id;
+        }
+        let id = self.qualifier_values.len() as u32;
+        self.qualifier_values.push(qualifiers.clone());
+        self.qualifier_ids.insert(qualifiers.clone(), id);
+        id
+    }
+    fn qualifier_id(&self, qualifiers: &str) -> Option<u32> {
+        self.qualifier_ids.get(qualifiers).copied()
+    }
+    pub(crate) fn intern_flag(&mut self, flag: &EntryFlag) -> u32 {
+        if let Some(&id) = self.flag_ids.get(flag) {
+            return id;
+        }
+        let id = self.flag_values.len() as u32;
+        self.flag_values.push(flag.clone());
+        self.flag_ids.insert(flag.clone(), id);
+        id
+    }
     pub fn add_type(&mut self, type_id: u8, qualifiers: &str) {
-        self.types.insert((type_id, qualifiers.to_string()), ());
+        self.types.insert((type_id, Arc::from(qualifiers)));
+    }
+    pub(crate) fn add_type_shared(&mut self, type_id: u8, qualifiers: EntryQualifiers) {
+        self.types.insert((type_id, qualifiers));
     }
     pub fn has_type_spec(&self, type_id: u8) -> bool {
         self.type_specs.contains_key(&type_id)
@@ -452,40 +498,41 @@ impl ResPackage {
         entry_id: u32,
         name: &str,
     ) -> Result<(), String> {
-        let res_id = res_id_of(group_id, type_id, entry_id);
-        let res_id = self.resolve_alias(res_id);
+        let res_id = self.resolve_alias(res_id_of(group_id, type_id, entry_id));
         if self.entry_specs.contains_key(&res_id) {
             return Err(format!("Repeated entry spec: resId=0x{:08x}", res_id));
         }
-        let type_name = match self.type_specs.get(&type_of(res_id)) {
-            Some(ts) => ts.name.clone(),
+        self.add_entry_spec_resolved(res_id, name)
+    }
+    pub(crate) fn add_entry_spec_resolved(
+        &mut self,
+        res_id: u32,
+        name: &str,
+    ) -> Result<(), String> {
+        let type_id = type_of(res_id);
+        let type_name = match self.type_specs.get(&type_id) {
+            Some(ts) => ts.name.as_str(),
             None => {
-                return Err(format!(
-                    "Missing type spec: typeId=0x{:02x}",
-                    type_of(res_id)
-                ))
+                return Err(format!("Missing type spec: typeId=0x{:02x}", type_id))
             }
         };
-        let mut name = name.to_string();
-        if self
-            .name_registry
-            .contains(&format!("{}/{}", type_name, name))
-        {
-            name = String::new();
-        }
-        let name = if is_valid_entry_name(&name) {
-            name
+        let initial_key = format!("{}/{}", type_name, name);
+        let (final_name, registry_key) = if self.name_registry.contains(&initial_key) {
+            (String::new(), format!("{}/", type_name))
+        } else if is_valid_entry_name(name) {
+            (name.to_string(), initial_key)
         } else {
-            format!("{}0x{:08x}", RENAMED_PREFIX, res_id)
+            let renamed = format!("{}0x{:08x}", RENAMED_PREFIX, res_id);
+            let key = format!("{}/{}", type_name, renamed);
+            (renamed, key)
         };
         let spec = ResEntrySpec {
             res_id,
-            type_id: type_of(res_id),
+            type_id,
             id: entry_of(res_id),
-            name,
+            name: final_name,
         };
-        self.name_registry
-            .insert(format!("{}/{}", type_name, &spec.name));
+        self.name_registry.insert(registry_key);
         self.entry_specs.insert(res_id, spec);
         self.entry_spec_order.push(res_id);
         Ok(())
@@ -522,8 +569,52 @@ impl ResPackage {
         value: ResValue,
         flag: Option<(String, bool)>,
     ) -> Result<(), String> {
+        let qualifiers: EntryQualifiers = Arc::from(qualifiers);
+        let flag = flag.map(|(name, negated)| (Arc::from(name), negated));
+        self.add_entry_with_flag_shared(group_id, type_id, entry_id, qualifiers, value, flag)
+    }
+    pub(crate) fn add_entry_with_flag_shared(
+        &mut self,
+        group_id: u8,
+        type_id: u8,
+        entry_id: u32,
+        qualifiers: EntryQualifiers,
+        value: ResValue,
+        flag: Option<EntryFlag>,
+    ) -> Result<(), String> {
+        let qualifier_id = self.intern_qualifier(&qualifiers);
+        let flag_id = flag.as_ref().map(|f| self.intern_flag(f));
+        self.types
+            .insert((type_of(res_id_of(group_id, type_id, entry_id)), qualifiers.clone()));
+        self.add_entry_with_flag_shared_id(
+            group_id,
+            type_id,
+            entry_id,
+            qualifiers,
+            qualifier_id,
+            value,
+            flag,
+            flag_id,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_entry_with_flag_shared_id(
+        &mut self,
+        group_id: u8,
+        type_id: u8,
+        entry_id: u32,
+        qualifiers: EntryQualifiers,
+        qualifier_id: u32,
+        value: ResValue,
+        flag: Option<EntryFlag>,
+        flag_id: Option<u32>,
+    ) -> Result<(), String> {
         let res_id = self.resolve_alias(res_id_of(group_id, type_id, entry_id));
-        let key = (res_id, qualifiers.to_string(), flag.clone());
+        let key = EntryKey {
+            res_id,
+            qualifiers: qualifier_id,
+            flag: flag_id,
+        };
         if self.entries.contains_key(&key) {
             return Err(format!(
                 "Repeated entry: resId=0x{:08x}, config={}",
@@ -533,32 +624,51 @@ impl ResPackage {
         if !self.entry_specs.contains_key(&res_id) {
             return Err(format!("Missing entry spec: resId=0x{:08x}", res_id));
         }
-        self.types
-            .insert((type_of(res_id), qualifiers.to_string()), ());
         self.entries.insert(
             key,
             ResEntry {
                 res_id,
                 type_id: type_of(res_id),
                 id: entry_of(res_id),
-                qualifiers: qualifiers.to_string(),
+                qualifier_id,
+                qualifiers,
                 value,
                 flag,
             },
         );
         Ok(())
     }
-    pub fn has_entry_with_flag(
+    pub fn has_entry_with_flag_id(
         &self,
         group_id: u8,
         type_id: u8,
         entry_id: u32,
-        qualifiers: &str,
-        flag: Option<&(String, bool)>,
+        qualifier_id: u32,
+        flag_id: Option<u32>,
     ) -> bool {
         let res_id = self.resolve_alias(res_id_of(group_id, type_id, entry_id));
-        self.entries
-            .contains_key(&(res_id, qualifiers.to_string(), flag.cloned()))
+        self.entries.contains_key(&EntryKey {
+            res_id,
+            qualifiers: qualifier_id,
+            flag: flag_id,
+        })
+    }
+    pub(crate) fn get_entry_mut_by_key(
+        &mut self,
+        res_id: u32,
+        qualifiers: &EntryQualifiers,
+        flag: Option<&EntryFlag>,
+    ) -> Option<&mut ResEntry> {
+        let qualifiers = self.qualifier_ids.get(qualifiers).copied()?;
+        let flag = match flag {
+            Some(f) => Some(*self.flag_ids.get(f)?),
+            None => None,
+        };
+        self.entries.get_mut(&EntryKey {
+            res_id,
+            qualifiers,
+            flag,
+        })
     }
     pub fn get_entry(
         &self,
@@ -568,7 +678,12 @@ impl ResPackage {
         qualifiers: &str,
     ) -> Option<&ResEntry> {
         let res_id = self.resolve_alias(res_id_of(group_id, type_id, entry_id));
-        self.entries.get(&(res_id, qualifiers.to_string(), None))
+        let qualifiers = self.qualifier_id(qualifiers)?;
+        self.entries.get(&EntryKey {
+            res_id,
+            qualifiers,
+            flag: None,
+        })
     }
     pub fn list_entries(&self) -> Vec<&ResEntry> {
         self.entries.values().collect()
@@ -643,6 +758,7 @@ impl ResPackageGroup {
 }
 pub struct ResTable {
     pub package_groups: Vec<ResPackageGroup>,
+    group_indices: [u8; 256],
     pub lib_package_ids: Vec<u8>,
     pub frame_package_ids: Vec<u8>,
     pub dynamic_ref_table: Vec<(u8, String)>,
@@ -658,6 +774,7 @@ impl ResTable {
     pub fn new() -> ResTable {
         ResTable {
             package_groups: Vec::new(),
+            group_indices: [u8::MAX; 256],
             lib_package_ids: Vec::new(),
             frame_package_ids: Vec::new(),
             dynamic_ref_table: Vec::new(),
@@ -710,10 +827,19 @@ impl ResTable {
             };
         }
         self.package_groups.push(ResPackageGroup::new(id, name));
-        Ok(self.package_groups.len() - 1)
+        let index = self.package_groups.len() - 1;
+        if index < u8::MAX as usize {
+            self.group_indices[id as usize] = index as u8;
+        }
+        Ok(index)
     }
     pub fn get_package_group_index(&self, id: u8) -> Option<usize> {
-        self.package_groups.iter().position(|g| g.id == id)
+        let index = self.group_indices[id as usize];
+        if index != u8::MAX && (index as usize) < self.package_groups.len() {
+            Some(index as usize)
+        } else {
+            self.package_groups.iter().position(|g| g.id == id)
+        }
     }
     pub fn main_package_group(&self) -> Option<&ResPackageGroup> {
         self.main_group.map(|i| &self.package_groups[i])
@@ -765,8 +891,15 @@ impl ResTable {
         };
         let group = &mut self.package_groups[g];
         let alias = *group.base().aliases.get(&res_id).unwrap_or(&res_id);
-        let key = (alias, String::new(), None);
         for pkg in group.packages.iter_mut() {
+            let Some(qualifiers) = pkg.qualifier_id("") else {
+                continue;
+            };
+            let key = EntryKey {
+                res_id: alias,
+                qualifiers,
+                flag: None,
+            };
             if let Some(entry) = pkg.entries.get_mut(&key) {
                 if let ResValue::Bag(crate::res::values::BagValue::Attr(a)) = &mut entry.value {
                     a.add_value_type(value_type);

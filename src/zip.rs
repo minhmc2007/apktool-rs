@@ -1,4 +1,5 @@
 use crate::cursor::Cursor;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -13,33 +14,37 @@ pub struct ZipEntry {
 pub struct ZipFile {
     data: Vec<u8>,
     pub entries: Vec<ZipEntry>,
+    index: HashMap<String, usize>,
 }
 impl ZipFile {
     pub fn open(path: &Path) -> io::Result<ZipFile> {
         let data = fs::read(path)?;
-        let entries = parse_central_directory(&data)?;
-        Ok(ZipFile { data, entries })
+        Self::from_bytes(data)
     }
     pub fn from_bytes(data: Vec<u8>) -> io::Result<ZipFile> {
         let entries = parse_central_directory(&data)?;
-        Ok(ZipFile { data, entries })
+        let index = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.name.clone(), i))
+            .collect();
+        Ok(ZipFile {
+            data,
+            entries,
+            index,
+        })
     }
     pub fn contains(&self, name: &str) -> bool {
-        self.entries.iter().any(|e| e.name == name)
+        self.index.contains_key(name)
     }
     pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
-        let entry = self
-            .entries
-            .iter()
-            .rev()
-            .find(|e| e.name == name)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("zip entry not found: {}", name),
-                )
-            })?;
-        self.read_entry(entry)
+        let index = self.index.get(name).copied().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("zip entry not found: {}", name),
+            )
+        })?;
+        self.read_entry(&self.entries[index])
     }
     pub fn read_entry(&self, entry: &ZipEntry) -> io::Result<Vec<u8>> {
         if entry.local_offset > self.data.len() as u64 {

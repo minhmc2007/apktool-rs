@@ -327,8 +327,10 @@ impl Dex {
                 static_values,
             });
         }
+        let string_flags = Dex::compute_string_flags(&strings);
         Ok(Dex {
             strings,
+            string_flags,
             type_ids,
             proto_ids,
             field_ids,

@@ -2061,8 +2061,22 @@ static LEGACY_TAIL_OPCODES: &[OpcodeInfo] = &[
         flags: 0x187,
     },
 ];
+static OPCODE_TABLE: std::sync::LazyLock<Vec<Option<&'static OpcodeInfo>>> =
+    std::sync::LazyLock::new(|| {
+        let max = OPCODES
+            .iter()
+            .map(|o| o.value as usize)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let mut table = vec![None; max];
+        for op in OPCODES {
+            table[op.value as usize] = Some(op);
+        }
+        table
+    });
 pub fn opcode_for(value: u16) -> Option<&'static OpcodeInfo> {
-    OPCODES.iter().find(|o| o.value == value)
+    OPCODE_TABLE.get(value as usize).copied().flatten()
 }
 pub fn opcode_for_version(value: u16, dex_version: u32) -> Option<&'static OpcodeInfo> {
     if dex_version < 38 && (0xfa..=0xff).contains(&value) {

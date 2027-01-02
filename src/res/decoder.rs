@@ -1,3 +1,4 @@
+use crate::fasthash::FastMap;
 use crate::res::arsc::ArscParser;
 use crate::res::axml::{AxmlDecoder, EventHandler};
 use crate::res::serializer::ResXmlSerializer;
@@ -71,6 +72,16 @@ impl ApkInfoState {
         }
     }
 }
+enum FileTaskKind {
+    Xml,
+    Png9,
+    Raw,
+}
+struct FileTask {
+    path: String,
+    out_path: PathBuf,
+    kind: FileTaskKind,
+}
 pub struct ResDecoder<'a> {
     pub table: ResTable,
     pub zip: &'a ZipFile,
@@ -79,10 +90,17 @@ pub struct ResDecoder<'a> {
     pub info: ApkInfoState,
     pub res_file_map: HashMap<String, String>,
     framework_loaded: bool,
+    prefetched_framework: Option<Result<Vec<ResPackageGroup>, String>>,
     pub first_error: Option<String>,
+    jobs: usize,
 }
 impl<'a> ResDecoder<'a> {
-    pub fn new(zip: &'a ZipFile, out_dir: &Path, config: DecodeConfig) -> ResDecoder<'a> {
+    pub fn new(
+        zip: &'a ZipFile,
+        out_dir: &Path,
+        config: DecodeConfig,
+        jobs: usize,
+    ) -> ResDecoder<'a> {
         ResDecoder {
             table: ResTable::new(),
             zip,
@@ -91,7 +109,9 @@ impl<'a> ResDecoder<'a> {
             info: ApkInfoState::new(),
             res_file_map: HashMap::new(),
             framework_loaded: false,
+            prefetched_framework: None,
             first_error: None,
+            jobs: jobs.max(1),
         }
     }
     pub fn load_table(&mut self) -> Result<(), String> {
@@ -128,6 +148,10 @@ impl<'a> ResDecoder<'a> {
             self.framework_loaded = true;
             return Ok(());
         }
+        if let Some(result) = self.prefetched_framework.take() {
+            let groups = result?;
+            return self.merge_framework_groups(groups);
+        }
         let path = framework_apk_path(
             self.config.frame_path.as_deref(),
             self.config.frame_tag.as_deref(),
@@ -136,14 +160,13 @@ impl<'a> ResDecoder<'a> {
             Some(p) => p,
             None => return Err("Framework not found".into()),
         };
-        let fw_zip = ZipFile::open(&path)
-            .map_err(|e| format!("Could not open framework: {} ({})", e, path.display()))?;
-        let arsc = fw_zip
-            .read("resources.arsc")
-            .map_err(|e| format!("Framework has no resources.arsc: {}", e))?;
-        let mut parser = ArscParser::new(true, true);
-        parser.parse(&arsc)?;
-        let groups = parser.table.package_groups;
+        let groups = parse_framework_groups(&path)?;
+        self.merge_framework_groups(groups)
+    }
+    fn merge_framework_groups(
+        &mut self,
+        groups: Vec<ResPackageGroup>,
+    ) -> Result<(), String> {
         for g in groups {
             let gi = self.table.add_package_group(g.id, g.name.clone(), true)?;
             self.table.package_groups[gi] = g;
@@ -182,7 +205,28 @@ impl<'a> ResDecoder<'a> {
         out
     }
     pub fn decode_resources(&mut self) -> Result<(), String> {
-        self.load_table()?;
+        let framework_candidate = if self.framework_loaded {
+            None
+        } else {
+            existing_framework_apk_path(
+                self.config.frame_path.as_deref(),
+                self.config.frame_tag.as_deref(),
+            )
+        };
+        let (load_result, framework_result) = std::thread::scope(|scope| {
+            let handle = framework_candidate
+                .map(|path| scope.spawn(move || parse_framework_groups(&path)));
+            let load_result = self.load_table();
+            let framework_result = handle.map(|h| match h.join() {
+                Ok(result) => result,
+                Err(_) => Err("Framework worker panicked".to_string()),
+            });
+            (load_result, framework_result)
+        });
+        if let Some(result) = framework_result {
+            self.prefetched_framework = Some(result);
+        }
+        load_result?;
         self.scan_refs_and_load_framework()?;
         self.resolve_keys()?;
         self.decode_file_resources()?;
@@ -201,35 +245,34 @@ impl<'a> ResDecoder<'a> {
         let group_id = self.table.package_groups[gi].id;
         let mut style_keys: Vec<(u32, u32)> = Vec::new();
         let mut symbol_keys: Vec<(u32, u32)> = Vec::new();
-        let group = &self.table.package_groups[gi];
-        let entries: Vec<(u32, ResValue)> = if group_id == SYS_PACKAGE_ID {
-            group
-                .list_entries()
-                .iter()
-                .map(|e| (e.res_id, e.value.clone()))
-                .collect()
-        } else {
-            group
-                .base()
-                .list_entries()
-                .iter()
-                .map(|e| (e.res_id, e.value.clone()))
-                .collect()
-        };
-        for (res_id, value) in &entries {
-            if let ResValue::Bag(bag) = value {
-                match bag {
-                    BagValue::Attr(a) => {
-                        for s in &a.symbols {
-                            symbol_keys.push((*res_id, s.key_id));
+        {
+            let group = &self.table.package_groups[gi];
+            let mut scan_entry = |entry: &ResEntry| {
+                if let ResValue::Bag(bag) = &entry.value {
+                    match bag {
+                        BagValue::Attr(a) => {
+                            for s in &a.symbols {
+                                symbol_keys.push((entry.res_id, s.key_id));
+                            }
                         }
-                    }
-                    BagValue::Style(style) => {
-                        for (_, key_id, _) in &style.items {
-                            style_keys.push((*res_id, *key_id));
+                        BagValue::Style(style) => {
+                            for (_, key_id, _) in &style.items {
+                                style_keys.push((entry.res_id, *key_id));
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                }
+            };
+            if group_id == SYS_PACKAGE_ID {
+                for pkg in &group.packages {
+                    for entry in pkg.entries.values() {
+                        scan_entry(entry);
+                    }
+                }
+            } else {
+                for entry in group.base().entries.values() {
+                    scan_entry(entry);
                 }
             }
         }
@@ -276,8 +319,8 @@ impl<'a> ResDecoder<'a> {
         let _ = pkg.add_entry_spec(group_id, type_id, entry_id, &name);
         let _ = pkg.add_entry(group_id, type_id, entry_id, "", value);
     }
-    fn apply_pending_attr_mutations(&mut self) {
-        for (name_id, value_type) in crate::res::axml::take_pending_attr_mutations() {
+    fn apply_pending_attr_mutations(&mut self, pending: Vec<(u32, u8)>) {
+        for (name_id, value_type) in pending {
             self.table.add_value_type_to_attr(name_id, value_type);
         }
     }
@@ -287,7 +330,7 @@ impl<'a> ResDecoder<'a> {
             None => return Ok(()),
         };
         let group_id = self.table.package_groups[gi].id;
-        let entries: Vec<(u32, String, String, Option<(String, bool)>, ResValue)> = {
+        let entries: Vec<(u32, String, EntryQualifiers, Option<EntryFlag>, String)> = {
             let group = &self.table.package_groups[gi];
             let app_pkg = group.base();
             let list: Vec<&ResEntry> = if group_id == SYS_PACKAGE_ID {
@@ -295,117 +338,217 @@ impl<'a> ResDecoder<'a> {
             } else {
                 app_pkg.list_entries()
             };
-            list.iter()
-                .map(|e| {
+            list.into_iter()
+                .filter_map(|e| {
+                    let ResValue::FileRef { path } = &e.value else {
+                        return None;
+                    };
                     let type_name = group
                         .base()
                         .type_specs
                         .get(&e.type_id)
                         .map(|t| t.name.clone())
                         .unwrap_or_default();
-                    (
+                    Some((
                         e.res_id,
                         type_name,
                         e.qualifiers.clone(),
                         e.flag.clone(),
-                        e.value.clone(),
-                    )
+                        path.clone(),
+                    ))
                 })
                 .collect()
         };
-        for (res_id, type_name, qualifiers, flag, value) in entries {
-            if let ResValue::FileRef { path } = value {
-                if !self.zip.contains(&path) {
-                    let pkg = self.table.package_groups[gi].base_mut();
-                    if let Some(entry) =
-                        pkg.entries
-                            .get_mut(&(res_id, qualifiers.clone(), flag.clone()))
-                    {
-                        entry.value = ResValue::Str {
-                            text: crate::res::stringpool::Text::Raw(path.clone()),
-                        };
-                    }
-                    continue;
+        let mut created_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        let mut tasks: Vec<FileTask> = Vec::with_capacity(entries.len());
+        for (res_id, type_name, qualifiers, flag, path) in entries {
+            if !self.zip.contains(&path) {
+                let pkg = self.table.package_groups[gi].base_mut();
+                if let Some(entry) = pkg.get_entry_mut_by_key(res_id, &qualifiers, flag.as_ref()) {
+                    entry.value = ResValue::Str {
+                        text: crate::res::stringpool::Text::Raw(path.clone()),
+                    };
                 }
-                let ext = if path.ends_with(".9.png") {
-                    "9.png".to_string()
+                continue;
+            }
+            let ext = if path.ends_with(".9.png") {
+                "9.png".to_string()
+            } else {
+                match path.rfind('.') {
+                    Some(idx) => path[idx + 1..].to_lowercase(),
+                    None => String::new(),
+                }
+            };
+            let mut kind = FileTaskKind::Raw;
+            if !ext.is_empty() && type_name != "raw" {
+                match ext.as_str() {
+                    "xml" | "xsd" => kind = FileTaskKind::Xml,
+                    "9.png" => kind = FileTaskKind::Png9,
+                    _ => {}
+                }
+            }
+            let name = match self.table.resolve_spec(res_id) {
+                Some(spec) => spec.name.clone(),
+                None => continue,
+            };
+            let out_rel = format!(
+                "res/{}{}/{}{}",
+                type_name,
+                qualifiers,
+                name,
+                if ext.is_empty() {
+                    String::new()
                 } else {
-                    match path.rfind('.') {
-                        Some(idx) => path[idx + 1..].to_lowercase(),
-                        None => String::new(),
-                    }
-                };
-                let mut decoder_type = "raw";
-                if !ext.is_empty() && type_name != "raw" {
-                    match ext.as_str() {
-                        "xml" | "xsd" => decoder_type = "xml",
-                        "9.png" => decoder_type = "png9",
-                        _ => {}
-                    }
+                    format!(".{}", ext)
                 }
-                let name = match self.table.resolve_spec(res_id) {
-                    Some(spec) => spec.name.clone(),
-                    None => continue,
-                };
-                let out_rel = format!(
-                    "res/{}{}/{}{}",
-                    type_name,
-                    qualifiers,
-                    name,
-                    if ext.is_empty() {
-                        String::new()
-                    } else {
-                        format!(".{}", ext)
-                    }
-                );
-                self.res_file_map.insert(path.clone(), out_rel.clone());
-                let data = match self.zip.read(&path) {
-                    Ok(d) => d,
+            );
+            self.res_file_map.insert(path.clone(), out_rel.clone());
+            let out_path = self.out_dir.join(&out_rel);
+            if let Some(parent) = out_path.parent() {
+                if !created_dirs.contains(parent) {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    created_dirs.insert(parent.to_path_buf());
+                }
+            }
+            tasks.push(FileTask {
+                path,
+                out_path,
+                kind,
+            });
+        }
+        if self.jobs <= 1 || tasks.len() <= 1 {
+            for task in &tasks {
+                self.decode_file_task_sequential(task)?;
+            }
+            return Ok(());
+        }
+        let table = &self.table;
+        let zip = self.zip;
+        let ignore_raw_values = self.config.ignore_raw_values;
+        let skip_unresolved = self.config.is_decode_resolve_lazy();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let total = tasks.len();
+        let worker = || -> (bool, Vec<String>) {
+            let mut conflict = false;
+            let mut feature_flags = Vec::new();
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= total {
+                    break;
+                }
+                let task = &tasks[i];
+                let data = match zip.read(&task.path) {
+                    Ok(data) => data,
                     Err(_) => continue,
                 };
-                let out_path = self.out_dir.join(&out_rel);
-                if let Some(parent) = out_path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                match decoder_type {
-                    "xml" => {
+                match task.kind {
+                    FileTaskKind::Xml => {
                         let mut serial = ResXmlSerializer::new(true);
                         let mut handler = ResXmlHandler::new();
-                        let ignore_raw_values = self.config.ignore_raw_values;
-                        let skip_unresolved = self.config.is_decode_resolve_lazy();
-                        let result = {
-                            let mut dec = AxmlDecoder::new(
-                                &mut self.table,
+                        let (result, task_conflict) = {
+                            let mut dec = AxmlDecoder::new_readonly(
+                                table,
                                 ignore_raw_values,
                                 skip_unresolved,
                             );
-                            dec.decode(&data, &mut serial, Some(&mut handler))
+                            let result = dec.decode(&data, &mut serial, Some(&mut handler));
+                            (result, dec.has_conflict())
                         };
-                        self.apply_pending_attr_mutations();
+                        if task_conflict {
+                            conflict = true;
+                        }
                         match result {
                             Ok(_) => {
-                                self.info
-                                    .feature_flags
-                                    .extend(handler.feature_flags.iter().cloned());
-                                let _ = std::fs::write(&out_path, serial.result().as_bytes());
+                                feature_flags.extend(handler.feature_flags);
+                                let _ = std::fs::write(&task.out_path, serial.result().as_bytes());
                             }
                             Err(_) => {
-                                let _ = std::fs::write(&out_path, &data);
+                                let _ = std::fs::write(&task.out_path, &data);
                             }
                         }
                     }
-                    "png9" => match crate::res::ninepatch::decode_nine_patch(&data) {
+                    FileTaskKind::Png9 => match crate::res::ninepatch::decode_nine_patch(&data) {
                         Some(png_data) => {
-                            let _ = std::fs::write(&out_path, &png_data);
+                            let _ = std::fs::write(&task.out_path, &png_data);
                         }
                         None => {
-                            let _ = std::fs::write(&out_path, &data);
+                            let _ = std::fs::write(&task.out_path, &data);
                         }
                     },
-                    _ => {
-                        let _ = std::fs::write(&out_path, &data);
+                    FileTaskKind::Raw => {
+                        let _ = std::fs::write(&task.out_path, &data);
                     }
                 }
+            }
+            (conflict, feature_flags)
+        };
+        let results = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 1..self.jobs {
+                let worker = &worker;
+                handles.push(scope.spawn(move || worker()));
+            }
+            let mut out = vec![worker()];
+            for handle in handles {
+                if let Ok(result) = handle.join() {
+                    out.push(result);
+                }
+            }
+            out
+        });
+        let mut conflict = false;
+        for (task_conflict, feature_flags) in results {
+            conflict |= task_conflict;
+            self.info.feature_flags.extend(feature_flags);
+        }
+        if conflict {
+            for task in &tasks {
+                if matches!(task.kind, FileTaskKind::Xml) {
+                    self.decode_file_task_sequential(task)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn decode_file_task_sequential(&mut self, task: &FileTask) -> Result<(), String> {
+        let data = match self.zip.read(&task.path) {
+            Ok(data) => data,
+            Err(_) => return Ok(()),
+        };
+        match task.kind {
+            FileTaskKind::Xml => {
+                let mut serial = ResXmlSerializer::new(true);
+                let mut handler = ResXmlHandler::new();
+                let ignore_raw_values = self.config.ignore_raw_values;
+                let skip_unresolved = self.config.is_decode_resolve_lazy();
+                let (result, pending) = {
+                    let mut dec = AxmlDecoder::new(&mut self.table, ignore_raw_values, skip_unresolved);
+                    let result = dec.decode(&data, &mut serial, Some(&mut handler));
+                    (result, dec.take_pending_mutations())
+                };
+                self.apply_pending_attr_mutations(pending);
+                match result {
+                    Ok(_) => {
+                        self.info
+                            .feature_flags
+                            .extend(handler.feature_flags.iter().cloned());
+                        let _ = std::fs::write(&task.out_path, serial.result().as_bytes());
+                    }
+                    Err(_) => {
+                        let _ = std::fs::write(&task.out_path, &data);
+                    }
+                }
+            }
+            FileTaskKind::Png9 => match crate::res::ninepatch::decode_nine_patch(&data) {
+                Some(png_data) => {
+                    let _ = std::fs::write(&task.out_path, &png_data);
+                }
+                None => {
+                    let _ = std::fs::write(&task.out_path, &data);
+                }
+            },
+            FileTaskKind::Raw => {
+                let _ = std::fs::write(&task.out_path, &data);
             }
         }
         Ok(())
@@ -415,102 +558,173 @@ impl<'a> ResDecoder<'a> {
             Some(gi) => gi,
             None => return Ok(()),
         };
-        let group_id = self.table.package_groups[gi].id;
-        let group = &self.table.package_groups[gi];
+        let table = &self.table;
+        let out_dir = self.out_dir.as_path();
+        let group_id = table.package_groups[gi].id;
+        let group = &table.package_groups[gi];
         let app_pkg = group.base();
-        let list: Vec<&ResEntry> = if group_id == SYS_PACKAGE_ID {
-            group.list_entries()
-        } else {
-            app_pkg.list_entries()
-        };
-        let mut entries_map: HashMap<
-            (String, String),
-            Vec<(u32, String, String, ResValue, Option<String>)>,
-        > = HashMap::new();
-        let mut needs_namespace: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
-        for entry in list {
-            let is_serializable = match &entry.value {
-                ResValue::FileRef { .. } => false,
-                _ => true,
-            };
-            let is_alias = group.base().aliases.contains_key(&entry.res_id);
-            if !is_serializable || is_alias {
-                continue;
+        struct ValueEntry<'a> {
+            res_id: u32,
+            name: &'a str,
+            value: &'a ResValue,
+            feature_flag: Option<(&'a str, bool)>,
+        }
+        struct ValueGroup<'a> {
+            type_name: &'a str,
+            qualifiers: &'a str,
+            has_namespace: bool,
+            entries: Vec<ValueEntry<'a>>,
+        }
+        let mut type_names: Vec<&str> = vec![""; 256];
+        for (type_id, spec) in &app_pkg.type_specs {
+            type_names[*type_id as usize] = spec.name.as_str();
+        }
+        let mut groups: FastMap<u64, ValueGroup<'_>> = FastMap::default();
+        fn add_entry<'a>(
+            groups: &mut FastMap<u64, ValueGroup<'a>>,
+            table: &'a ResTable,
+            app_pkg: &'a ResPackage,
+            type_names: &[&'a str],
+            entry: &'a ResEntry,
+            use_package_specs: bool,
+        ) {
+            if matches!(&entry.value, ResValue::FileRef { .. }) {
+                return;
             }
-            let type_name = app_pkg
-                .type_specs
-                .get(&entry.type_id)
-                .map(|t| t.name.clone())
-                .unwrap_or_default();
-            let name = match self.table.resolve_spec(entry.res_id) {
-                Some(spec) => spec.name.clone(),
-                None => continue,
+            if !app_pkg.aliases.is_empty() && app_pkg.aliases.contains_key(&entry.res_id) {
+                return;
+            }
+            let type_name = type_names[entry.type_id as usize];
+            let spec = if use_package_specs {
+                app_pkg.entry_specs.get(&entry.res_id)
+            } else {
+                table.resolve_spec(entry.res_id)
             };
-            let feature_flag = entry.flag.as_ref().map(|(flag_name, negated)| {
-                if *negated {
-                    format!("!{}", flag_name)
-                } else {
-                    flag_name.clone()
+            let Some(spec) = spec else {
+                return;
+            };
+            let feature_flag = entry
+                .flag
+                .as_ref()
+                .map(|(flag_name, negated)| (&**flag_name, *negated));
+            let group_key = ((entry.type_id as u64) << 32) | entry.qualifier_id as u64;
+            let group = groups
+                .entry(group_key)
+                .or_insert_with(|| ValueGroup {
+                    type_name,
+                    qualifiers: &*entry.qualifiers,
+                    has_namespace: false,
+                    entries: Vec::new(),
+                });
+            if feature_flag.is_some() {
+                group.has_namespace = true;
+            }
+            group.entries.push(ValueEntry {
+                res_id: entry.res_id,
+                name: spec.name.as_str(),
+                value: &entry.value,
+                feature_flag,
+            });
+        }
+        if group_id == SYS_PACKAGE_ID {
+            for pkg in &group.packages {
+                for entry in pkg.entries.values() {
+                    add_entry(&mut groups, table, app_pkg, &type_names, entry, false);
+                }
+            }
+        } else {
+            for entry in app_pkg.entries.values() {
+                add_entry(&mut groups, table, app_pkg, &type_names, entry, true);
+            }
+        }
+        let mut keys: Vec<u64> = groups.keys().copied().collect();
+        keys.sort_unstable();
+        let mut work: Vec<ValueGroup<'_>> = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(group) = groups.remove(&key) {
+                work.push(group);
+            }
+        }
+        let sort_chunk = |chunk: &mut [ValueGroup<'_>]| {
+            for group in chunk {
+                group.entries.sort_by_key(|e| e.res_id);
+            }
+        };
+        if self.jobs > 1 && work.len() > 1 {
+            let chunk = work.len().div_ceil(self.jobs);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for part in work.chunks_mut(chunk) {
+                    handles.push(scope.spawn(move || sort_chunk(part)));
+                }
+                for h in handles {
+                    let _ = h.join();
                 }
             });
-            let key = (type_name.clone(), entry.qualifiers.clone());
-            if entry.flag.is_some() {
-                needs_namespace.insert(key.clone());
-            }
-            entries_map.entry(key).or_default().push((
-                entry.res_id,
-                type_name,
-                name,
-                entry.value.clone(),
-                feature_flag,
-            ));
+        } else {
+            sort_chunk(&mut work);
         }
-        let mut keys: Vec<(String, String)> = entries_map.keys().cloned().collect();
-        keys.sort();
-        for key in keys {
-            let Some(mut entries) = entries_map.remove(&key) else {
-                continue;
-            };
-            let (type_name, qualifiers) = &key;
-            entries.sort_by_key(|(id, ..)| *id);
-            let file_stem = if type_name.ends_with('s') {
-                type_name.clone()
-            } else if type_name == "^attr-private" {
+        let write_group = |group: &ValueGroup<'_>| {
+            let file_stem = if group.type_name.ends_with('s') {
+                group.type_name.to_string()
+            } else if group.type_name == "^attr-private" {
                 "attrs-private".to_string()
             } else {
-                format!("{}s", type_name)
+                format!("{}s", group.type_name)
             };
-            let out_rel = format!("res/values{}/{}.xml", qualifiers, file_stem);
-            let out_path = self.out_dir.join(&out_rel);
+            let out_rel = format!("res/values{}/{}.xml", group.qualifiers, file_stem);
+            let out_path = out_dir.join(&out_rel);
             if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                let _ = std::fs::create_dir_all(parent);
             }
             let mut serial = ResXmlSerializer::new(false);
             serial.set_output();
             serial.start_document();
-            if needs_namespace.contains(&key) {
+            if group.has_namespace {
                 serial.set_prefix("android", crate::res::axml::ANDROID_RES_NS);
             }
             serial.start_tag(None, "resources");
-            for (res_id, type_name, entry_name, value, feature_flag) in &entries {
+            for entry in &group.entries {
                 let ctx = EntryCtx {
-                    type_name: type_name.clone(),
-                    entry_name: entry_name.clone(),
-                    res_id: *res_id,
-                    feature_flag: feature_flag.clone(),
+                    type_name: group.type_name,
+                    entry_name: entry.name,
+                    res_id: entry.res_id,
+                    feature_flag: entry.feature_flag,
                 };
-                match value {
-                    ResValue::Bag(bag) => {
-                        bag.serialize_to_values_xml(&mut serial, &self.table, &ctx)
-                    }
-                    other => other.serialize_to_values_xml(&mut serial, &self.table, &ctx),
+                match entry.value {
+                    ResValue::Bag(bag) => bag.serialize_to_values_xml(&mut serial, table, &ctx),
+                    other => other.serialize_to_values_xml(&mut serial, table, &ctx),
                 }
             }
             serial.end_tag(None, "resources");
             serial.end_document();
             let _ = std::fs::write(&out_path, serial.result().as_bytes());
+        };
+        if self.jobs <= 1 || work.len() <= 1 {
+            for group in &work {
+                write_group(group);
+            }
+            return Ok(());
         }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let total = work.len();
+        let worker = || loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= total {
+                break;
+            }
+            write_group(&work[i]);
+        };
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 1..self.jobs {
+                handles.push(scope.spawn(worker));
+            }
+            worker();
+            for h in handles {
+                let _ = h.join();
+            }
+        });
         Ok(())
     }
     fn generate_public_xml(&mut self) -> Result<(), String> {
@@ -730,11 +944,12 @@ impl<'a> ResDecoder<'a> {
         let mut serial = ResXmlSerializer::new(true);
         let ignore_raw_values = self.config.ignore_raw_values;
         let skip_unresolved = self.config.is_decode_resolve_lazy();
-        let result = {
+        let (result, pending) = {
             let mut dec = AxmlDecoder::new(&mut self.table, ignore_raw_values, skip_unresolved);
-            dec.decode(&data, &mut serial, Some(&mut handler))
+            let result = dec.decode(&data, &mut serial, Some(&mut handler));
+            (result, dec.take_pending_mutations())
         };
-        self.apply_pending_attr_mutations();
+        self.apply_pending_attr_mutations(pending);
         let result = result?;
         let manifest_path = self.out_dir.join("AndroidManifest.xml");
         let _ = std::fs::write(&manifest_path, serial.result().as_bytes());
@@ -1004,6 +1219,53 @@ impl EventHandler for ManifestHandler {
         }
         false
     }
+}
+fn framework_dir(frame_path: Option<&str>) -> PathBuf {
+    match frame_path {
+        Some(p) if !p.is_empty() => PathBuf::from(p),
+        _ => {
+            let base = std::env::var("XDG_DATA_HOME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                    PathBuf::from(home).join(".local/share")
+                });
+            base.join("apktool/framework")
+        }
+    }
+}
+fn framework_tag_suffix(tag: Option<&str>) -> String {
+    match tag {
+        Some(t) if !t.is_empty() => format!("-{}.apk", t),
+        _ => ".apk".to_string(),
+    }
+}
+fn framework_apk_path_if_exists(frame_path: Option<&str>, tag: Option<&str>) -> Option<PathBuf> {
+    let dir = framework_dir(frame_path);
+    let with_tag = dir.join(format!("1{}", framework_tag_suffix(tag)));
+    if with_tag.exists() {
+        return Some(with_tag);
+    }
+    let untagged = dir.join(format!("1{}", framework_tag_suffix(None)));
+    if untagged.exists() {
+        return Some(untagged);
+    }
+    None
+}
+fn existing_framework_apk_path(frame_path: Option<&str>, tag: Option<&str>) -> Option<PathBuf> {
+    framework_apk_path_if_exists(frame_path, tag)
+}
+fn parse_framework_groups(path: &Path) -> Result<Vec<ResPackageGroup>, String> {
+    let fw_zip = ZipFile::open(path)
+        .map_err(|e| format!("Could not open framework: {} ({})", e, path.display()))?;
+    let arsc = fw_zip
+        .read("resources.arsc")
+        .map_err(|e| format!("Framework has no resources.arsc: {}", e))?;
+    let mut parser = ArscParser::new(true, true);
+    parser.parse(&arsc)?;
+    Ok(parser.table.package_groups)
 }
 pub fn framework_apk_path(frame_path: Option<&str>, tag: Option<&str>) -> Option<PathBuf> {
     let dir = match frame_path {

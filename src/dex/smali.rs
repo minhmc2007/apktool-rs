@@ -91,21 +91,13 @@ const ACCESS_FLAGS: [(u32, &str, u8); 19] = [
     (0x10000, "constructor", FLAG_METHOD),
     (0x20000, "declared-synchronized", FLAG_METHOD),
 ];
-fn access_flags_for_class(access: u32) -> Vec<&'static str> {
-    access_flags(access, FLAG_CLASS)
-}
-fn access_flags_for_field(access: u32) -> Vec<&'static str> {
-    access_flags(access, FLAG_FIELD)
-}
-fn access_flags_for_method(access: u32) -> Vec<&'static str> {
-    access_flags(access, FLAG_METHOD)
-}
-fn access_flags(access: u32, kind: u8) -> Vec<&'static str> {
-    ACCESS_FLAGS
-        .iter()
-        .filter(|(v, _, kinds)| (kinds & kind) != 0 && (access & v) != 0)
-        .map(|(_, name, _)| *name)
-        .collect()
+fn write_access_flags(w: &mut SmaliWriter, access: u32, kind: u8) {
+    for (v, name, kinds) in ACCESS_FLAGS {
+        if (kinds & kind) != 0 && (access & v) != 0 {
+            w.write_str(name);
+            w.write_char(' ');
+        }
+    }
 }
 fn is_wide_type(t: &str) -> bool {
     t == "J" || t == "D"
@@ -122,7 +114,7 @@ fn write_annotation(w: &mut SmaliWriter, dex: &Dex, a: &Annotation) {
     w.write_str(".annotation ");
     w.write_str(annotation_visibility(a.visibility));
     w.write_char(' ');
-    w.write_type(dex.type_str(a.type_));
+    w.write_type_idx(dex, a.type_);
     w.write_char('\n');
     w.write_annotation_elements(dex, &a.elements);
     w.write_str(".end annotation\n");
@@ -140,15 +132,12 @@ fn write_annotations(w: &mut SmaliWriter, dex: &Dex, annotations: &[Annotation])
 fn write_class(dex: &Dex, class_def: &ClassDef) -> String {
     let mut w = SmaliWriter::new();
     w.write_str(".class ");
-    for flag in access_flags_for_class(class_def.access) {
-        w.write_str(flag);
-        w.write_char(' ');
-    }
-    w.write_type(dex.type_str(class_def.class));
+    write_access_flags(&mut w, class_def.access, FLAG_CLASS);
+    w.write_type_idx(dex, class_def.class);
     w.write_char('\n');
     if let Some(s) = class_def.superclass {
         w.write_str(".super ");
-        w.write_type(dex.type_str(s));
+        w.write_type_idx(dex, s);
         w.write_char('\n');
     }
     if let Some(source) = &class_def.source_file {
@@ -161,7 +150,7 @@ fn write_class(dex: &Dex, class_def: &ClassDef) -> String {
         w.write_str("# interfaces\n");
         for iface in &class_def.interfaces {
             w.write_str(".implements ");
-            w.write_type(dex.type_str(*iface));
+            w.write_type_idx(dex, *iface);
             w.write_char('\n');
         }
     }
@@ -295,14 +284,11 @@ fn write_field(w: &mut SmaliWriter, dex: &Dex, field: &DexField, set_in_static_c
         }
     }
     w.write_str(".field ");
-    for flag in access_flags_for_field(field.access) {
-        w.write_str(flag);
-        w.write_char(' ');
-    }
+    write_access_flags(w, field.access, FLAG_FIELD);
     if let Some(f) = dex.field(field.field_idx as u16) {
-        w.write_simple_name(dex.string_or_empty(f.name));
+        w.write_simple_name_idx(dex, f.name);
         w.write_char(':');
-        w.write_type(dex.type_str(f.type_));
+        w.write_type_idx(dex, f.type_);
     }
     if let Some(v) = initial_value {
         w.write_str(" = ");
@@ -426,8 +412,8 @@ struct MethodContext<'a> {
     dex: &'a Dex,
     register_count: usize,
     parameter_register_count: usize,
-    insns: Vec<Insn>,
-    effective: Vec<Insn>,
+    insns: &'a [Insn],
+    effective_storage: Option<Vec<Insn>>,
     eff_addrs: Vec<u32>,
     insn_addr_map: Vec<(u32, usize)>,
     labels: Vec<Label>,
@@ -436,6 +422,9 @@ struct MethodContext<'a> {
     sparse_map: Vec<(u32, u32)>,
 }
 impl<'a> MethodContext<'a> {
+    fn effective(&self) -> &[Insn] {
+        self.effective_storage.as_deref().unwrap_or(self.insns)
+    }
     fn param_base(&self) -> usize {
         self.register_count
             .saturating_sub(self.parameter_register_count)
@@ -502,31 +491,28 @@ fn write_method(w: &mut SmaliWriter, dex: &Dex, method: &DexMethod) {
     if !is_static {
         parameter_register_count += 1;
     }
-    let param_types: Vec<u16> = proto.params.clone();
-    for &pt in &param_types {
+    let param_types: &[u16] = &proto.params;
+    for &pt in param_types {
         parameter_register_count += 1;
         if is_wide_type(dex.type_str(pt)) {
             parameter_register_count += 1;
         }
     }
     w.write_str(".method ");
-    for flag in access_flags_for_method(method.access) {
-        w.write_str(flag);
-        w.write_char(' ');
-    }
-    w.write_method_name(dex.string_or_empty(m.name));
+    write_access_flags(w, method.access, FLAG_METHOD);
+    w.write_method_name_idx(dex, m.name);
     w.write_char('(');
-    for &pt in &param_types {
-        w.write_type(dex.type_str(pt));
+    for &pt in param_types {
+        w.write_type_idx(dex, pt);
     }
     w.write_char(')');
-    w.write_type(dex.type_str(proto.return_type));
+    w.write_type_idx(dex, proto.return_type);
     w.write_char('\n');
     let code = match &method.code {
         Some(c) => c,
         None => {
             w.indent(4);
-            write_params(w, dex, method, is_static, &param_types);
+            write_params(w, dex, method, is_static, param_types);
             write_annotations(w, dex, &method.annotations);
             w.deindent(4);
             w.write_str(".end method\n");
@@ -537,125 +523,136 @@ fn write_method(w: &mut SmaliWriter, dex: &Dex, method: &DexMethod) {
     w.write_str(".locals ");
     w.write_signed_int_as_dec(code.registers as i32 - parameter_register_count as i32);
     w.write_char('\n');
-    write_params(w, dex, method, is_static, &param_types);
+    write_params(w, dex, method, is_static, param_types);
     write_annotations(w, dex, &method.annotations);
     w.write_char('\n');
+    let has_payload = code.insns_decoded.iter().any(|insn| {
+        matches!(
+            insn.data,
+            InsnData::PackedSwitchPayload { .. } | InsnData::SparseSwitchPayload { .. }
+        )
+    });
+    let insns_slice: &[Insn] = &code.insns_decoded;
     let mut ctx = MethodContext {
         dex,
         register_count: code.registers as usize,
         parameter_register_count,
-        insns: Vec::new(),
-        effective: Vec::new(),
+        insns: insns_slice,
+        effective_storage: if has_payload {
+            Some(insns_slice.to_vec())
+        } else {
+            None
+        },
         eff_addrs: Vec::new(),
-        insn_addr_map: Vec::new(),
+        insn_addr_map: Vec::with_capacity(insns_slice.len()),
         labels: Vec::new(),
         label_index: HashMap::new(),
         packed_map: Vec::new(),
         sparse_map: Vec::new(),
     };
-    ctx.insns = code.insns_decoded.clone();
     let mut addr = 0u32;
     for (i, insn) in ctx.insns.iter().enumerate() {
         ctx.insn_addr_map.push((addr, i));
         addr += insn.code_units;
     }
     let code_size = addr;
-    ctx.effective = ctx.insns.clone();
-    let mut end_offset = code_size;
-    let mut i = 0usize;
-    while i < ctx.insns.len() {
-        let insn = &ctx.insns[i];
-        let code_offset = ctx.insn_addr_map[i].0;
-        if super::opcodes::opcode_for_version(insn.opcode, dex.dex_version)
-            .map(|o| o.name == "packed-switch")
-            .unwrap_or(false)
-        {
-            if let InsnData::RegBranch31 { offset, .. } = insn.data {
-                let raw_target = (code_offset as i64 + offset as i64) as u32;
-                if let Some(found) = ctx.find_payload_offset(raw_target, 0x0100) {
-                    let target_offset = found;
-                    if ctx.packed_map.iter().any(|(k, _)| *k == target_offset) {
-                        let payload_idx = ctx
-                            .insn_addr_map
-                            .iter()
-                            .find(|(a, _)| *a == target_offset)
-                            .map(|(_, i)| *i)
-                            .unwrap_or(0);
-                        let payload = ctx.insns[payload_idx].clone();
-                        let new_target = end_offset;
-                        let new_insn = Insn {
-                            opcode: insn.opcode,
-                            code_units: insn.code_units,
-                            data: InsnData::RegBranch31 {
-                                reg: match insn.data {
-                                    InsnData::RegBranch31 { reg, .. } => reg,
-                                    _ => 0,
+    if has_payload {
+        let mut end_offset = code_size;
+        let mut i = 0usize;
+        while i < ctx.insns.len() {
+            let insn = &ctx.insns[i];
+            let code_offset = ctx.insn_addr_map[i].0;
+            let op_name = super::opcodes::opcode_for_version(insn.opcode, dex.dex_version)
+                .map(|o| o.name)
+                .unwrap_or("");
+            if op_name == "packed-switch" {
+                if let InsnData::RegBranch31 { offset, .. } = insn.data {
+                    let raw_target = (code_offset as i64 + offset as i64) as u32;
+                    if let Some(found) = ctx.find_payload_offset(raw_target, 0x0100) {
+                        let target_offset = found;
+                        if ctx.packed_map.iter().any(|(k, _)| *k == target_offset) {
+                            let payload_idx = ctx
+                                .insn_addr_map
+                                .iter()
+                                .find(|(a, _)| *a == target_offset)
+                                .map(|(_, i)| *i)
+                                .unwrap_or(0);
+                            let payload = ctx.insns[payload_idx].clone();
+                            let new_target = end_offset;
+                            let new_insn = Insn {
+                                opcode: insn.opcode,
+                                code_units: insn.code_units,
+                                data: InsnData::RegBranch31 {
+                                    reg: match insn.data {
+                                        InsnData::RegBranch31 { reg, .. } => reg,
+                                        _ => 0,
+                                    },
+                                    offset: new_target as i32 - code_offset as i32,
                                 },
-                                offset: new_target as i32 - code_offset as i32,
-                            },
-                            original_opcode: None,
-                        };
-                        ctx.effective[i] = new_insn;
-                        end_offset += payload.code_units;
-                        ctx.effective.push(payload.clone());
-                        ctx.packed_map.push((new_target, code_offset));
-                    } else {
-                        ctx.packed_map.push((target_offset, code_offset));
+                                original_opcode: None,
+                            };
+                            let effective = ctx.effective_storage.as_mut().unwrap();
+                            effective[i] = new_insn;
+                            end_offset += payload.code_units;
+                            effective.push(payload.clone());
+                            ctx.packed_map.push((new_target, code_offset));
+                        } else {
+                            ctx.packed_map.push((target_offset, code_offset));
+                        }
+                    }
+                }
+            } else if op_name == "sparse-switch" {
+                if let InsnData::RegBranch31 { offset, .. } = insn.data {
+                    let raw_target = (code_offset as i64 + offset as i64) as u32;
+                    if let Some(found) = ctx.find_payload_offset(raw_target, 0x0200) {
+                        let target_offset = found;
+                        if ctx.sparse_map.iter().any(|(k, _)| *k == target_offset) {
+                            let payload_idx = ctx
+                                .insn_addr_map
+                                .iter()
+                                .find(|(a, _)| *a == target_offset)
+                                .map(|(_, i)| *i)
+                                .unwrap_or(0);
+                            let payload = ctx.insns[payload_idx].clone();
+                            let new_target = end_offset;
+                            let new_insn = Insn {
+                                opcode: insn.opcode,
+                                code_units: insn.code_units,
+                                data: InsnData::RegBranch31 {
+                                    reg: match insn.data {
+                                        InsnData::RegBranch31 { reg, .. } => reg,
+                                        _ => 0,
+                                    },
+                                    offset: new_target as i32 - code_offset as i32,
+                                },
+                                original_opcode: None,
+                            };
+                            let effective = ctx.effective_storage.as_mut().unwrap();
+                            effective[i] = new_insn;
+                            end_offset += payload.code_units;
+                            effective.push(payload.clone());
+                            ctx.sparse_map.push((new_target, code_offset));
+                        } else {
+                            ctx.sparse_map.push((target_offset, code_offset));
+                        }
                     }
                 }
             }
-        } else if super::opcodes::opcode_for_version(insn.opcode, dex.dex_version)
-            .map(|o| o.name == "sparse-switch")
-            .unwrap_or(false)
-        {
-            if let InsnData::RegBranch31 { offset, .. } = insn.data {
-                let raw_target = (code_offset as i64 + offset as i64) as u32;
-                if let Some(found) = ctx.find_payload_offset(raw_target, 0x0200) {
-                    let target_offset = found;
-                    if ctx.sparse_map.iter().any(|(k, _)| *k == target_offset) {
-                        let payload_idx = ctx
-                            .insn_addr_map
-                            .iter()
-                            .find(|(a, _)| *a == target_offset)
-                            .map(|(_, i)| *i)
-                            .unwrap_or(0);
-                        let payload = ctx.insns[payload_idx].clone();
-                        let new_target = end_offset;
-                        let new_insn = Insn {
-                            opcode: insn.opcode,
-                            code_units: insn.code_units,
-                            data: InsnData::RegBranch31 {
-                                reg: match insn.data {
-                                    InsnData::RegBranch31 { reg, .. } => reg,
-                                    _ => 0,
-                                },
-                                offset: new_target as i32 - code_offset as i32,
-                            },
-                            original_opcode: None,
-                        };
-                        ctx.effective[i] = new_insn;
-                        end_offset += payload.code_units;
-                        ctx.effective.push(payload.clone());
-                        ctx.sparse_map.push((new_target, code_offset));
-                    } else {
-                        ctx.sparse_map.push((target_offset, code_offset));
-                    }
-                }
-            }
+            i += 1;
         }
-        i += 1;
     }
-    let mut eff_addrs = Vec::with_capacity(ctx.effective.len());
+    let mut eff_addrs = Vec::with_capacity(ctx.effective().len());
     let mut a = 0u32;
-    for insn in &ctx.effective {
+    for insn in ctx.effective() {
         eff_addrs.push(a);
         a += insn.code_units;
     }
     ctx.eff_addrs = eff_addrs;
-    let mut items: Vec<MethodItem> = Vec::new();
-    for (idx, _insn) in ctx.effective.iter().enumerate() {
+    let eff_len = ctx.effective().len();
+    let mut items: Vec<MethodItem> = Vec::with_capacity(eff_len * 2 + code.debug.as_ref().map(|d| d.items.len()).unwrap_or(0) + code.tries.len() * 2 + 4);
+    for idx in 0..eff_len {
         items.push(MethodItem::Instruction(idx));
-        if idx != ctx.effective.len() - 1 {
+        if idx != eff_len - 1 {
             items.push(MethodItem::Blank {
                 addr: ctx.eff_addrs[idx],
             });
@@ -752,8 +749,8 @@ fn write_method(w: &mut SmaliWriter, dex: &Dex, method: &DexMethod) {
             }
         }
     }
-    for idx in 0..ctx.effective.len() {
-        let insn = &ctx.effective[idx];
+    for idx in 0..ctx.effective().len() {
+        let insn = &ctx.effective()[idx];
         let code_addr = ctx.eff_addrs[idx];
         let op = opcode_for_version(insn.opcode, ctx.dex.dex_version);
         let data = &insn.data;
@@ -792,9 +789,9 @@ fn write_method(w: &mut SmaliWriter, dex: &Dex, method: &DexMethod) {
             _ => {}
         }
     }
-    for idx in 0..ctx.effective.len() {
+    for idx in 0..ctx.effective().len() {
         let code_addr = ctx.eff_addrs[idx];
-        let payload_targets: Option<(Vec<i32>, bool)> = match &ctx.effective[idx].data {
+        let payload_targets: Option<(Vec<i32>, bool)> = match &ctx.effective()[idx].data {
             InsnData::PackedSwitchPayload { targets, .. } => Some((targets.clone(), true)),
             InsnData::SparseSwitchPayload { targets, .. } => Some((targets.clone(), false)),
             _ => None,
@@ -893,22 +890,26 @@ fn write_params(
     let debug = method.code.as_ref().and_then(|c| c.debug.as_ref());
     for (i, &pt) in param_types.iter().enumerate() {
         let parameter_type = dex.type_str(pt);
-        let parameter_name: Option<String> =
-            debug.and_then(|d| d.param_names.get(i).and_then(|n| n.clone()));
-        let annotations = method.param_annotations.get(i).cloned().unwrap_or_default();
+        let parameter_name: Option<&str> =
+            debug.and_then(|d| d.param_names.get(i).and_then(|n| n.as_deref()));
+        let annotations: &[Annotation] = method
+            .param_annotations
+            .get(i)
+            .map(|a| a.as_slice())
+            .unwrap_or(&[]);
         if parameter_name.is_some() || !annotations.is_empty() {
             w.write_str(".param p");
             w.write_signed_int_as_dec(register_number);
-            if let Some(name) = &parameter_name {
+            if let Some(name) = parameter_name {
                 w.write_str(", ");
                 w.write_quoted_string(name);
             }
             w.write_str("    # ");
-            w.write_type(parameter_type);
+            w.write_type_idx(dex, pt);
             w.write_char('\n');
             if !annotations.is_empty() {
                 w.indent(4);
-                write_annotations(w, dex, &annotations);
+                write_annotations(w, dex, annotations);
                 w.deindent(4);
                 w.write_str(".end param\n");
             }
@@ -944,7 +945,7 @@ fn write_item(w: &mut SmaliWriter, ctx: &MethodContext, item: &MethodItem) -> bo
                 None => w.write_str(".catchall"),
                 Some(t) => {
                     w.write_str(".catch ");
-                    w.write_type(dex.type_str(*t));
+                    w.write_type_idx(dex, *t);
                 }
             }
             w.write_str(" {:");
@@ -1043,7 +1044,7 @@ fn write_local(
     }
     w.write_char(':');
     match type_ {
-        Some(t) => w.write_type(dex.type_str(t)),
+        Some(t) => w.write_type_idx(dex, t),
         None => w.write_type("V"),
     }
     if let Some(s) = sig {
@@ -1097,7 +1098,7 @@ fn write_invoke_range_registers(w: &mut SmaliWriter, ctx: &MethodContext, start:
 }
 fn write_instruction(w: &mut SmaliWriter, ctx: &MethodContext, idx: usize) {
     let dex = ctx.dex;
-    let insn = &ctx.effective[idx];
+    let insn = &ctx.effective()[idx];
     let code_addr = ctx.eff_addrs[idx];
     let op = match opcode_for_version(insn.opcode, dex.dex_version) {
         Some(o) => o,
@@ -1549,27 +1550,13 @@ fn static_prefix(prefix: &str) -> &'static str {
 fn write_reference(w: &mut SmaliWriter, dex: &Dex, op: &OpcodeInfo, index: u32) {
     use super::opcodes::RefKind::*;
     match op.reference {
-        String => {
-            w.write_quoted_dex_string(dex, index);
-        }
-        Type => {
-            w.write_type(dex.type_str(index as u16));
-        }
-        Field => {
-            w.write_field_descriptor(dex, index as u16);
-        }
-        Method => {
-            w.write_method_descriptor(dex, index as u16);
-        }
-        MethodProto => {
-            w.write_method_proto_descriptor(dex, index as u16);
-        }
-        CallSite => {
-            w.write_call_site(dex, index as u16);
-        }
-        MethodHandle => {
-            w.write_method_handle(dex, index as u16);
-        }
+        String => w.write_quoted_dex_string(dex, index),
+        Type => w.write_type_idx(dex, index as u16),
+        Field => w.write_field_descriptor(dex, index as u16),
+        Method => w.write_method_descriptor(dex, index as u16),
+        MethodProto => w.write_method_proto_descriptor(dex, index as u16),
+        CallSite => w.write_call_site(dex, index as u16),
+        MethodHandle => w.write_method_handle(dex, index as u16),
         None => {
             w.write_str(&index.to_string());
         }

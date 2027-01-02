@@ -123,65 +123,81 @@ pub fn decode_inner(
     let entries = sorted_entries(&zip);
     let has_manifest = zip.contains("AndroidManifest.xml");
     let has_resources = zip.contains("resources.arsc");
-    let mut res_decoder = ResDecoder::new(&zip, out_dir, config.clone());
-    let mut dex_files: HashSet<String> = HashSet::new();
-    let mut parsed: Vec<(crate::dex::model::Dex, std::path::PathBuf)> = Vec::new();
-    for entry in &entries {
-        if !is_classes_dex(&entry.name) {
-            continue;
-        }
-        if config.no_src {
-            let data = zip.read(&entry.name).map_err(|e| e.to_string())?;
-            if let Some(dest) = safe_join(out_dir, &entry.name) {
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                std::fs::write(&dest, data).map_err(|e| e.to_string())?;
-            }
-            continue;
-        }
-        let data = zip.read_entry(entry).map_err(|e| e.to_string())?;
-        let dex = crate::dex::model::Dex::parse(&data)
-            .map_err(|e| format!("Could not baksmali file: {}: {}", entry.name, e))?;
-        let dir_name = if entry.name != "classes.dex" {
-            let stem = entry
-                .name
-                .strip_suffix(".dex")
-                .unwrap_or(entry.name.as_str());
-            format!("smali_{}", stem.replace('/', "@"))
-        } else {
-            "smali".to_string()
-        };
-        let smali_dir = out_dir.join(dir_name);
-        std::fs::create_dir_all(&smali_dir).map_err(|e| e.to_string())?;
-        parsed.push((dex, smali_dir));
-        dex_files.insert(entry.name.clone());
-    }
-    if !parsed.is_empty() {
-        let refs: Vec<(&crate::dex::model::Dex, &std::path::Path)> =
-            parsed.iter().map(|(d, p)| (d, p.as_path())).collect();
-        crate::dex::smali::write_classes_across_dexes(&refs, jobs)
-            .map_err(|e| format!("Could not baksmali sources: {}", e))?;
-        let api = parsed.iter().map(|(d, _)| d.api_level).min().unwrap_or(0);
-        if api > 0 {
-            crate::dex::set_inferred_api_level(api);
-        }
-    }
+    let mut res_decoder = ResDecoder::new(&zip, out_dir, config.clone(), jobs);
     let mut res_file_map = std::collections::HashMap::new();
-    if has_resources && !config.no_res {
-        if config.only_manifest {
-            res_decoder.load_table()?;
-        } else {
-            res_decoder.decode_resources()?;
-            res_file_map = res_decoder.res_file_map.clone();
-        }
-    }
-    if has_manifest && !config.no_res {
-        res_decoder.decode_manifest()?;
-    } else if has_manifest {
-        let data = zip.read("AndroidManifest.xml").map_err(|e| e.to_string())?;
-        std::fs::write(out_dir.join("AndroidManifest.xml"), data).map_err(|e| e.to_string())?;
-    }
+    let (dex_result, res_result) = std::thread::scope(|scope| {
+        let dex_handle = scope.spawn(|| -> Result<HashSet<String>, String> {
+            let mut dex_files: HashSet<String> = HashSet::new();
+            let mut parsed: Vec<(crate::dex::model::Dex, std::path::PathBuf)> = Vec::new();
+            for entry in &entries {
+                if !is_classes_dex(&entry.name) {
+                    continue;
+                }
+                if config.no_src {
+                    let data = zip.read(&entry.name).map_err(|e| e.to_string())?;
+                    if let Some(dest) = safe_join(out_dir, &entry.name) {
+                        if let Some(parent) = dest.parent() {
+                            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        std::fs::write(&dest, data).map_err(|e| e.to_string())?;
+                    }
+                    continue;
+                }
+                let data = zip.read_entry(entry).map_err(|e| e.to_string())?;
+                let dex = crate::dex::model::Dex::parse(&data)
+                    .map_err(|e| format!("Could not baksmali file: {}: {}", entry.name, e))?;
+                let dir_name = if entry.name != "classes.dex" {
+                    let stem = entry
+                        .name
+                        .strip_suffix(".dex")
+                        .unwrap_or(entry.name.as_str());
+                    format!("smali_{}", stem.replace('/', "@"))
+                } else {
+                    "smali".to_string()
+                };
+                let smali_dir = out_dir.join(dir_name);
+                std::fs::create_dir_all(&smali_dir).map_err(|e| e.to_string())?;
+                parsed.push((dex, smali_dir));
+                dex_files.insert(entry.name.clone());
+            }
+            if !parsed.is_empty() {
+                let refs: Vec<(&crate::dex::model::Dex, &std::path::Path)> =
+                    parsed.iter().map(|(d, p)| (d, p.as_path())).collect();
+                crate::dex::smali::write_classes_across_dexes(&refs, jobs)
+                    .map_err(|e| format!("Could not baksmali sources: {}", e))?;
+                let api = parsed.iter().map(|(d, _)| d.api_level).min().unwrap_or(0);
+                if api > 0 {
+                    crate::dex::set_inferred_api_level(api);
+                }
+            }
+            Ok(dex_files)
+        });
+        let res_result: Result<(), String> = (|| {
+            if has_resources && !config.no_res {
+                if config.only_manifest {
+                    res_decoder.load_table()?;
+                } else {
+                    res_decoder.decode_resources()?;
+                    res_file_map = res_decoder.res_file_map.clone();
+                }
+            }
+            if has_manifest && !config.no_res {
+                res_decoder.decode_manifest()?;
+            } else if has_manifest {
+                let data = zip.read("AndroidManifest.xml").map_err(|e| e.to_string())?;
+                std::fs::write(out_dir.join("AndroidManifest.xml"), data)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })();
+        let dex_result = match dex_handle.join() {
+            Ok(result) => result,
+            Err(_) => Err("DEX worker panicked".to_string()),
+        };
+        (dex_result, res_result)
+    });
+    let dex_files = dex_result?;
+    res_result?;
     let mut info = res_decoder.info;
     if !has_manifest || config.no_res {
         let api = crate::dex::inferred_api_level();

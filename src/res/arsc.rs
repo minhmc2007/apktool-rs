@@ -1,8 +1,10 @@
 use crate::cursor::Cursor;
 use crate::res::stringpool::StringPool;
+use crate::fasthash::FastSet;
 use crate::res::table::*;
 use crate::res::values::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 pub const RES_NULL_TYPE: u16 = 0x0000;
 pub const RES_STRING_POOL_TYPE: u16 = 0x0001;
 pub const RES_TABLE_TYPE: u16 = 0x0002;
@@ -235,7 +237,7 @@ impl ArscParser {
         let mut map = HashMap::new();
         for _ in 0..count {
             let idx = parser.read_u32()?;
-            if let Some(name) = vp.get_string(idx as i64) {
+            if let Some(name) = vp.get_str(idx as i64) {
                 map.insert(idx, name.to_string());
             }
         }
@@ -283,6 +285,7 @@ impl ArscParser {
         let mut value_pool_owned: Option<StringPool> = None;
         let mut key_pool = key_pool;
         let mut missing_specs: Vec<u32> = Vec::new();
+        let mut missing_set: FastSet<u32> = FastSet::default();
         let mut invalid_configs: Vec<String> = Vec::new();
         let mut has_sparse = false;
         let mut has_compact = false;
@@ -341,6 +344,7 @@ impl ArscParser {
                         type_id_offset,
                         &mut invalid_configs,
                         &mut missing_specs,
+                        &mut missing_set,
                         &mut has_sparse,
                         &mut has_compact,
                         None,
@@ -360,7 +364,7 @@ impl ArscParser {
                         sub.skip_chunk();
                         continue;
                     };
-                    let flag = (flag_name, negated);
+                    let flag: EntryFlag = (Arc::from(flag_name), negated);
                     let vp_ref: Option<&StringPool> = match (&value_pool, &value_pool_owned) {
                         (Some(v), _) => Some(*v),
                         (None, Some(o)) => Some(o),
@@ -380,6 +384,7 @@ impl ArscParser {
                                 type_id_offset,
                                 &mut invalid_configs,
                                 &mut missing_specs,
+                                &mut missing_set,
                                 &mut has_sparse,
                                 &mut has_compact,
                                 Some(flag.clone()),
@@ -429,6 +434,9 @@ impl ArscParser {
             let pkg = &mut group.packages[pi];
             let group_id = group.id;
             for &res_id in &missing_specs {
+                if !missing_set.contains(&res_id) {
+                    continue;
+                }
                 let type_id = type_of(res_id);
                 let type_name = match pkg.type_specs.get(&type_id) {
                     Some(ts) => ts.name.clone(),
@@ -481,9 +489,10 @@ impl ArscParser {
         type_id_offset: i32,
         invalid_configs: &mut Vec<String>,
         missing_specs: &mut Vec<u32>,
+        missing_set: &mut FastSet<u32>,
         has_sparse: &mut bool,
         has_compact: &mut bool,
-        flag: Option<(String, bool)>,
+        flag: Option<EntryFlag>,
     ) -> Result<(), String> {
         let tp = type_pool.ok_or("Missing type string pool.")?;
         let kp = key_pool.ok_or("Missing key string pool")?;
@@ -517,7 +526,12 @@ impl ArscParser {
         if is_sparse {
             *has_sparse = true;
         }
-        let qualifiers = config.qualifiers.clone();
+        let qualifiers: EntryQualifiers = Arc::from(config.qualifiers.as_str());
+        let qualifier_id = pkg.intern_qualifier(&qualifiers);
+        let flag_id = flag.as_ref().map(|f| pkg.intern_flag(f));
+        if add_entries {
+            pkg.add_type_shared(id, qualifiers.clone());
+        }
         let mut packed: Vec<(i64, u32)> = Vec::with_capacity(entry_count.min(1024));
         for i in 0..entry_count {
             let (index, offset) = if is_sparse {
@@ -542,7 +556,7 @@ impl ArscParser {
             if offset == NO_ENTRY {
                 if add_entries && !pkg.has_entry_spec(id, index, group_id) {
                     let res_id = res_id_of(group_id, id, index);
-                    if !missing_specs.contains(&res_id) {
+                    if missing_set.insert(res_id) {
                         missing_specs.push(res_id);
                     }
                 }
@@ -567,7 +581,7 @@ impl ArscParser {
             }
             parser.jump_to(entry_start as u64);
             let parsed = parse_entry(parser.stream(), value_pool, &type_name, group_id)?;
-            let (key, value, is_compact) = match parsed {
+            let (key, mut value, is_compact) = match parsed {
                 Some((key, value, is_compact)) => (key, value, is_compact),
                 None => (0, None, false),
             };
@@ -578,33 +592,58 @@ impl ArscParser {
                 i = group_end;
                 continue;
             }
+            let base_res_id = ((group_id as u32) << 24) | ((id as u32) << 16);
+            let aliases_empty = pkg.aliases.is_empty();
             for j in i..group_end {
                 let index = packed[j].1;
-                let res_id = res_id_of(group_id, id, index);
-                let Some(value) = &value else {
-                    if !pkg.has_entry_spec(id, index, group_id) && !missing_specs.contains(&res_id)
+                let raw_res_id = base_res_id | (index & 0xFFFF);
+                let check_res_id = if aliases_empty {
+                    raw_res_id
+                } else {
+                    pkg.resolve_alias(raw_res_id)
+                };
+                if value.is_none() {
+                    if !pkg.entry_specs.contains_key(&check_res_id)
+                        && missing_set.insert(raw_res_id)
                     {
-                        missing_specs.push(res_id);
+                        missing_specs.push(raw_res_id);
                     }
                     continue;
+                }
+                let check_key = EntryKey {
+                    res_id: check_res_id,
+                    qualifiers: qualifier_id,
+                    flag: flag_id,
                 };
-                if pkg.has_entry_with_flag(group_id, id, index, &qualifiers, flag.as_ref()) {
+                if pkg.entries.contains_key(&check_key) {
                     continue;
                 }
-                if !pkg.has_entry_spec(id, index, group_id) {
-                    let name = kp.get_string(key as i64).unwrap_or_default();
-                    pkg.add_entry_spec(group_id, id, index, &name)?;
-                    missing_specs.retain(|&r| r != res_id);
+                if !pkg.entry_specs.contains_key(&check_res_id) {
+                    let name = kp.get_str(key as i64).unwrap_or("");
+                    pkg.add_entry_spec_resolved(check_res_id, &name)?;
+                    missing_set.remove(&raw_res_id);
                 }
-                pkg.add_type(id, &qualifiers);
-                pkg.add_entry_with_flag(
-                    group_id,
-                    id,
-                    index,
-                    &qualifiers,
-                    value.clone(),
-                    flag.clone(),
-                )?;
+                let entry_value = if j + 1 == group_end {
+                    value.take().unwrap()
+                } else {
+                    value.as_ref().unwrap().clone()
+                };
+                pkg.entries.insert(
+                    EntryKey {
+                        res_id: raw_res_id,
+                        qualifiers: qualifier_id,
+                        flag: flag_id,
+                    },
+                    ResEntry {
+                        res_id: raw_res_id,
+                        type_id: type_of(raw_res_id),
+                        id: entry_of(raw_res_id),
+                        qualifier_id,
+                        qualifiers: qualifiers.clone(),
+                        value: entry_value,
+                        flag: flag.clone(),
+                    },
+                );
             }
             i = group_end;
         }
@@ -811,9 +850,10 @@ fn parse_entry(
     type_name: &str,
     group_id: u8,
 ) -> Result<Option<(u32, Option<ResValue>, bool)>, String> {
-    let size = c.read_u16().map_err(|e| e.to_string())? as u32;
-    let flags = c.read_u16().map_err(|e| e.to_string())? as u32;
-    let key = c.read_i32().map_err(|e| e.to_string())?;
+    let hdr = c.read_bytes(8).map_err(|e| e.to_string())?;
+    let size = u16::from_le_bytes([hdr[0], hdr[1]]) as u32;
+    let flags = u16::from_le_bytes([hdr[2], hdr[3]]) as u32;
+    let key = i32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
     let is_complex = (flags & ENTRY_FLAG_COMPLEX) != 0;
     let is_compact = (flags & ENTRY_FLAG_COMPACT) != 0;
     if key == -1 && !is_compact {
@@ -863,13 +903,14 @@ fn parse_item(
     in_bag: bool,
     group_id: u8,
 ) -> Result<Option<ResValue>, String> {
-    let size = c.read_u16().map_err(|e| e.to_string())? as u32;
+    let size_b = c.read_bytes(2).map_err(|e| e.to_string())?;
+    let size = u16::from_le_bytes([size_b[0], size_b[1]]) as u32;
     if size < 8 {
         return Ok(None);
     }
-    c.skip(1).map_err(|e| e.to_string())?;
-    let vtype = c.read_u8().map_err(|e| e.to_string())?;
-    let data = c.read_i32().map_err(|e| e.to_string())?;
+    let rest = c.read_bytes(6).map_err(|e| e.to_string())?;
+    let vtype = rest[1];
+    let data = i32::from_le_bytes([rest[2], rest[3], rest[4], rest[5]]);
     parse_item_typed(value_pool, type_name, in_bag, vtype, data, group_id)
 }
 fn parse_item_typed(

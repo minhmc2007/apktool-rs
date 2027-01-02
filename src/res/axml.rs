@@ -6,7 +6,6 @@ use crate::res::table::{
     entry_of, pkg_of, type_of, ResTable, APP_PACKAGE_ID, DUMMY_PREFIX, SYS_PACKAGE_ID,
 };
 use crate::res::values::*;
-use std::cell::RefCell;
 pub const RES_XML_FIRST_CHUNK_TYPE: u16 = 0x0100;
 pub const RES_XML_LAST_CHUNK_TYPE: u16 = 0x017F;
 pub const RES_XML_START_NAMESPACE_TYPE: u16 = 0x0100;
@@ -176,10 +175,31 @@ pub trait EventHandler {
         false
     }
 }
+enum TableAccess<'a> {
+    Mutable(&'a mut ResTable),
+    ReadOnly(&'a ResTable),
+}
+impl TableAccess<'_> {
+    fn get(&self) -> &ResTable {
+        match self {
+            TableAccess::Mutable(table) => table,
+            TableAccess::ReadOnly(table) => table,
+        }
+    }
+    fn as_mut(&mut self) -> Option<&mut ResTable> {
+        match self {
+            TableAccess::Mutable(table) => Some(*table),
+            TableAccess::ReadOnly(_) => None,
+        }
+    }
+}
 pub struct AxmlDecoder<'a> {
-    table: &'a mut ResTable,
+    table: TableAccess<'a>,
     ignore_raw_values: bool,
     skip_unresolved: bool,
+    pending_mutations: Vec<(u32, u8)>,
+    mutation_conflict: bool,
+    spec_conflict: bool,
 }
 pub struct AxmlResult {
     pub has_raw_values: bool,
@@ -191,10 +211,33 @@ impl<'a> AxmlDecoder<'a> {
         skip_unresolved: bool,
     ) -> AxmlDecoder<'a> {
         AxmlDecoder {
-            table,
+            table: TableAccess::Mutable(table),
             ignore_raw_values,
             skip_unresolved,
+            pending_mutations: Vec::new(),
+            mutation_conflict: false,
+            spec_conflict: false,
         }
+    }
+    pub fn new_readonly(
+        table: &'a ResTable,
+        ignore_raw_values: bool,
+        skip_unresolved: bool,
+    ) -> AxmlDecoder<'a> {
+        AxmlDecoder {
+            table: TableAccess::ReadOnly(table),
+            ignore_raw_values,
+            skip_unresolved,
+            pending_mutations: Vec::new(),
+            mutation_conflict: false,
+            spec_conflict: false,
+        }
+    }
+    pub fn take_pending_mutations(&mut self) -> Vec<(u32, u8)> {
+        std::mem::take(&mut self.pending_mutations)
+    }
+    pub fn has_conflict(&self) -> bool {
+        self.mutation_conflict || self.spec_conflict
     }
     pub fn decode(
         &mut self,
@@ -332,12 +375,12 @@ impl<'a> AxmlDecoder<'a> {
                     element_depth += 1;
                     let name = pool
                         .as_ref()
-                        .and_then(|p| p.get_string(name_index as i64))
-                        .unwrap_or_default();
+                        .and_then(|p| p.get_str(name_index as i64))
+                        .unwrap_or("");
                     let elem_ns = pool
                         .as_ref()
-                        .and_then(|p| p.get_string(namespace_index as i64))
-                        .unwrap_or_default();
+                        .and_then(|p| p.get_str(namespace_index as i64))
+                        .unwrap_or("");
                     let mut handler_attrs: Vec<(String, String, String)> = Vec::new();
                     for i in 0..attributes.len() {
                         let (a_ns, a_name, a_val) = self.render_attribute(
@@ -351,7 +394,7 @@ impl<'a> AxmlDecoder<'a> {
                     }
                     let mut handler_skip = false;
                     if let Some(h) = handler.as_deref_mut() {
-                        handler_skip = h.on_start_tag(element_depth, &name, &handler_attrs);
+                        handler_skip = h.on_start_tag(element_depth, name, &handler_attrs);
                     }
                     if !handler_skip {
                         let ns_start = ns.get_count(ns.get_depth() - 1);
@@ -361,23 +404,23 @@ impl<'a> AxmlDecoder<'a> {
                             let uri_idx = ns.get_uri(i);
                             let prefix = pool
                                 .as_ref()
-                                .and_then(|p| p.get_string(prefix_idx as i64))
-                                .unwrap_or_default();
+                                .and_then(|p| p.get_str(prefix_idx as i64))
+                                .unwrap_or("");
                             let uri = pool
                                 .as_ref()
-                                .and_then(|p| p.get_string(uri_idx as i64))
-                                .unwrap_or_default();
-                            serial.set_prefix(&prefix, &uri);
+                                .and_then(|p| p.get_str(uri_idx as i64))
+                                .unwrap_or("");
+                            serial.set_prefix(prefix, uri);
                         }
                         let elem_ns_opt = if elem_ns.is_empty() {
                             None
                         } else {
-                            Some(elem_ns.as_str())
+                            Some(elem_ns)
                         };
-                        serial.start_tag(elem_ns_opt, &name);
+                        serial.start_tag(elem_ns_opt, name);
                         for (a_ns, a_name, a_val) in &handler_attrs {
                             let suppressed = handler.as_deref_mut().map_or(false, |h| {
-                                h.on_attribute(element_depth, &name, a_ns, a_name, a_val)
+                                h.on_attribute(element_depth, name, a_ns, a_name, a_val)
                             });
                             if suppressed {
                                 continue;
@@ -397,24 +440,24 @@ impl<'a> AxmlDecoder<'a> {
                     self.skip_unread_header(&mut parser);
                     let name = pool
                         .as_ref()
-                        .and_then(|p| p.get_string(name_index as i64))
-                        .unwrap_or_default();
+                        .and_then(|p| p.get_str(name_index as i64))
+                        .unwrap_or("");
                     let elem_ns = pool
                         .as_ref()
-                        .and_then(|p| p.get_string(namespace_index as i64))
-                        .unwrap_or_default();
+                        .and_then(|p| p.get_str(namespace_index as i64))
+                        .unwrap_or("");
                     last_event_end = true;
                     let mut handler_skip = false;
                     if let Some(h) = handler.as_deref_mut() {
-                        handler_skip = h.on_end_tag(element_depth, &name);
+                        handler_skip = h.on_end_tag(element_depth, name);
                     }
                     if !handler_skip {
                         let elem_ns_opt = if elem_ns.is_empty() {
                             None
                         } else {
-                            Some(elem_ns.as_str())
+                            Some(elem_ns)
                         };
-                        serial.end_tag(elem_ns_opt, &name);
+                        serial.end_tag(elem_ns_opt, name);
                     }
                     element_depth -= 1;
                     pending_decrement = true;
@@ -425,9 +468,9 @@ impl<'a> AxmlDecoder<'a> {
                     self.skip_unread_header(&mut parser);
                     let text = pool
                         .as_ref()
-                        .and_then(|p| p.get_string(name_index as i64))
-                        .unwrap_or_default();
-                    serial.text(&text);
+                        .and_then(|p| p.get_str(name_index as i64))
+                        .unwrap_or("");
+                    serial.text(text);
                 }
                 _ => {
                     parser.skip_chunk();
@@ -495,7 +538,7 @@ impl<'a> AxmlDecoder<'a> {
             }
         };
         if name_id != 0 {
-            if let Some(spec) = self.table.resolve_spec(name_id) {
+            if let Some(spec) = self.table.get().resolve_spec(name_id) {
                 return (a_ns, spec.name.clone(), name_id);
             }
         }
@@ -504,37 +547,43 @@ impl<'a> AxmlDecoder<'a> {
             .and_then(|p| p.get_string(attr.name as i64))
             .unwrap_or_default();
         if name_id != 0 {
-            let target = self
-                .table
-                .main_group
-                .or_else(|| self.table.get_package_group_index(SYS_PACKAGE_ID));
+            let target = {
+                let table = self.table.get();
+                table
+                    .main_group
+                    .or_else(|| table.get_package_group_index(SYS_PACKAGE_ID))
+            };
             if let Some(gi) = target {
-                let group_id = self.table.package_groups[gi].id;
+                let group_id = self.table.get().package_groups[gi].id;
                 if !self.skip_unresolved && pkg_of(name_id) == group_id {
                     let type_id = type_of(name_id);
                     let entry_id = entry_of(name_id);
                     if name.is_empty() {
                         name = format!("{}0x{:08x}", DUMMY_PREFIX, name_id);
                     }
-                    let pkg = self.table.package_groups[gi].base_mut();
-                    if !pkg.type_specs.contains_key(&type_id) {
-                        let _ = pkg.add_type_spec(type_id, "attr");
-                        pkg.add_type(type_id, "");
-                    }
-                    if pkg
-                        .add_entry_spec(group_id, type_id, entry_id, &name)
-                        .is_ok()
-                    {
-                        if let Some(spec) = pkg.get_entry_spec(group_id, type_id, entry_id) {
-                            name = spec.name.clone();
+                    if let Some(table) = self.table.as_mut() {
+                        let pkg = table.package_groups[gi].base_mut();
+                        if !pkg.type_specs.contains_key(&type_id) {
+                            let _ = pkg.add_type_spec(type_id, "attr");
+                            pkg.add_type(type_id, "");
                         }
-                        let _ = pkg.add_entry(
-                            group_id,
-                            type_id,
-                            entry_id,
-                            "",
-                            ResValue::Bag(BagValue::Attr(AttrData::default_attr())),
-                        );
+                        if pkg
+                            .add_entry_spec(group_id, type_id, entry_id, &name)
+                            .is_ok()
+                        {
+                            if let Some(spec) = pkg.get_entry_spec(group_id, type_id, entry_id) {
+                                name = spec.name.clone();
+                            }
+                            let _ = pkg.add_entry(
+                                group_id,
+                                type_id,
+                                entry_id,
+                                "",
+                                ResValue::Bag(BagValue::Attr(AttrData::default_attr())),
+                            );
+                        }
+                    } else {
+                        self.spec_conflict = true;
                     }
                 }
             }
@@ -542,18 +591,15 @@ impl<'a> AxmlDecoder<'a> {
         (a_ns, name, name_id)
     }
     fn render_attribute_value(
-        &self,
+        &mut self,
         attr: &Attribute,
         name_id: u32,
         pool: &Option<StringPool>,
         has_raw_values: bool,
     ) -> String {
         if has_raw_values && !self.ignore_raw_values {
-            if let Some(raw) = pool
-                .as_ref()
-                .and_then(|p| p.get_string(attr.raw_value as i64))
-            {
-                return raw;
+            if let Some(raw) = pool.as_ref().and_then(|p| p.get_str(attr.raw_value as i64)) {
+                return raw.to_string();
             }
         }
         let value: Option<ResValue> = if attr.value_type == TYPE_STRING {
@@ -566,25 +612,42 @@ impl<'a> AxmlDecoder<'a> {
         let mut decoded: Option<String> = None;
         if let Some(value) = &value {
             if name_id != 0 {
-                if let Some(entry) = self.table.resolve_entry(name_id) {
-                    if let ResValue::Bag(BagValue::Attr(attr_data)) = &entry.value {
-                        let is_explicit_type = !matches!(
-                            attr.value_type,
-                            TYPE_NULL
-                                | TYPE_REFERENCE
-                                | TYPE_DYNAMIC_REFERENCE
-                                | TYPE_ATTRIBUTE
-                                | TYPE_DYNAMIC_ATTRIBUTE
-                        );
-                        if is_explicit_type && !has_symbols_for_value(attr_data, value) {
-                            pending_add_value_type(name_id, attr.value_type);
+                let mut pending_type: Option<u8> = None;
+                {
+                    let table = self.table.get();
+                    if let Some(entry) = table.resolve_entry(name_id) {
+                        if let ResValue::Bag(BagValue::Attr(attr_data)) = &entry.value {
+                            let is_explicit_type = !matches!(
+                                attr.value_type,
+                                TYPE_NULL
+                                    | TYPE_REFERENCE
+                                    | TYPE_DYNAMIC_REFERENCE
+                                    | TYPE_ATTRIBUTE
+                                    | TYPE_DYNAMIC_ATTRIBUTE
+                            );
+                            if is_explicit_type && !has_symbols_for_value(attr_data, value) {
+                                if attr_data.would_add_value_type(attr.value_type) {
+                                    self.mutation_conflict = true;
+                                }
+                                pending_type = Some(attr.value_type);
+                            }
+                            decoded = Some(attr_format_value(attr_data, table, value, true));
                         }
-                        decoded = Some(attr_format_value(attr_data, self.table, value, true));
+                    }
+                }
+                if let Some(value_type) = pending_type {
+                    if self.table.as_mut().is_some() {
+                        self.pending_mutations.push((name_id, value_type));
                     }
                 }
             } else {
                 let default_attr = AttrData::default_attr();
-                decoded = Some(attr_format_value(&default_attr, self.table, value, true));
+                decoded = Some(attr_format_value(
+                    &default_attr,
+                    self.table.get(),
+                    value,
+                    true,
+                ));
             }
         }
         match decoded {
@@ -592,7 +655,7 @@ impl<'a> AxmlDecoder<'a> {
             None => {
                 if let Some(value) = &value {
                     let default_attr = AttrData::default_attr();
-                    attr_format_value(&default_attr, self.table, value, true)
+                    attr_format_value(&default_attr, self.table.get(), value, true)
                 } else {
                     String::new()
                 }
@@ -600,23 +663,11 @@ impl<'a> AxmlDecoder<'a> {
         }
     }
     fn ref_group_id(&self) -> u8 {
-        match self.table.main_package_group() {
+        match self.table.get().main_package_group() {
             Some(g) => g.id,
             None => SYS_PACKAGE_ID,
         }
     }
-}
-thread_local! {
-    static PENDING_ADD_VALUE_TYPE: RefCell<Vec<(u32, u8)>> = RefCell::new(Vec::new());
-}
-fn pending_add_value_type(name_id: u32, value_type: u8) {
-    PENDING_ADD_VALUE_TYPE.with(|p| p.borrow_mut().push((name_id, value_type)));
-}
-pub fn take_pending_attr_mutations() -> Vec<(u32, u8)> {
-    PENDING_ADD_VALUE_TYPE.with(|p| {
-        let mut v = p.borrow_mut();
-        std::mem::take(&mut *v)
-    })
 }
 fn has_symbols_for_value(attr: &AttrData, value: &ResValue) -> bool {
     let data = match value.primitive_type() {

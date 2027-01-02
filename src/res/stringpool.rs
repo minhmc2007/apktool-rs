@@ -34,11 +34,10 @@ impl Text {
 }
 pub struct StringPool {
     string_offsets: Vec<u32>,
-    strings: Vec<u8>,
+    strings_len: usize,
     style_offsets: Vec<u32>,
     styles: Vec<u32>,
-    is_utf8: bool,
-    decoded: std::cell::RefCell<Vec<Option<Option<String>>>>,
+    decoded: Vec<Option<String>>,
 }
 pub const UTF8_FLAG: u32 = 0x00000100;
 impl StringPool {
@@ -89,64 +88,44 @@ impl StringPool {
             Vec::new()
         };
         let is_utf8 = (flags & UTF8_FLAG) != 0;
+        let strings_len = strings.len();
+        let mut decoded = Vec::with_capacity(string_offsets.len());
+        if strings_len == 0 {
+            decoded.resize(string_offsets.len(), None);
+        } else {
+            for &raw_offset in &string_offsets {
+                let mut offset = raw_offset as usize;
+                let length;
+                if is_utf8 {
+                    let (o, l) = get_utf8(&strings, offset);
+                    offset = o;
+                    length = l;
+                } else {
+                    let (o, l) = get_utf16(&strings, offset);
+                    offset = o;
+                    length = l;
+                }
+                decoded.push(decode_string(&strings, is_utf8, offset, length));
+            }
+        }
         Ok(StringPool {
             string_offsets,
-            strings,
+            strings_len,
             style_offsets,
             styles,
-            is_utf8,
-            decoded: std::cell::RefCell::new(Vec::new()),
+            decoded,
         })
     }
-    pub fn get_string(&self, index: i64) -> Option<String> {
-        if index < 0 || index as usize >= self.string_offsets.len() || self.strings.is_empty() {
+    pub fn get_str(&self, index: i64) -> Option<&str> {
+        if index < 0 || index as usize >= self.string_offsets.len() || self.strings_len == 0 {
             return None;
         }
-        let index = index as usize;
-        {
-            let d = self.decoded.borrow();
-            if let Some(cached) = d.get(index).and_then(|entry| entry.as_ref()) {
-                return cached.clone();
-            }
-        }
-        let mut offset = self.string_offsets[index] as usize;
-        let length;
-        if self.is_utf8 {
-            let (o, l) = get_utf8(&self.strings, offset);
-            offset = o;
-            length = l;
-        } else {
-            let (o, l) = get_utf16(&self.strings, offset);
-            offset = o;
-            length = l;
-        }
-        let string = self.decode_string(offset, length);
-        {
-            let mut d = self.decoded.borrow_mut();
-            if d.is_empty() {
-                d.resize(self.string_offsets.len(), None);
-            }
-            d[index] = Some(string.clone());
-        }
-        string
+        self.decoded
+            .get(index as usize)
+            .and_then(|entry| entry.as_deref())
     }
-    fn decode_string(&self, offset: usize, length: usize) -> Option<String> {
-        if offset + length > self.strings.len() {
-            return None;
-        }
-        if !self.is_utf8 {
-            let data = &self.strings[offset..offset + length];
-            let units: Vec<u16> = data
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                .collect();
-            return Some(crate::cursor::decode_utf16(&units));
-        }
-        let data = &self.strings[offset..offset + length];
-        match std::str::from_utf8(data) {
-            Ok(s) => Some(s.to_string()),
-            Err(_) => Some(decode_cesu8(data)),
-        }
+    pub fn get_string(&self, index: i64) -> Option<String> {
+        self.get_str(index).map(str::to_string)
     }
     pub fn get_text(&self, index: i64) -> Option<Text> {
         let string = self.get_string(index)?;
@@ -198,23 +177,31 @@ impl StringPool {
         }
         Some(out)
     }
-    pub fn debug_state(&self) -> String {
-        format!(
-            "offsets[0..4]={:?} n_offsets={} strings_len={} is_utf8={} styles_len={}",
-            &self.string_offsets.iter().take(4).collect::<Vec<_>>(),
-            self.string_offsets.len(),
-            self.strings.len(),
-            self.is_utf8,
-            self.styles.len()
-        )
-    }
     pub fn find_string(&self, s: &str) -> i64 {
         for i in 0..self.string_offsets.len() {
-            if self.get_string(i as i64).as_deref() == Some(s) {
+            if self.get_str(i as i64) == Some(s) {
                 return i as i64;
             }
         }
         -1
+    }
+}
+fn decode_string(strings: &[u8], is_utf8: bool, offset: usize, length: usize) -> Option<String> {
+    if offset + length > strings.len() {
+        return None;
+    }
+    if !is_utf8 {
+        let data = &strings[offset..offset + length];
+        let units: Vec<u16> = data
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        return Some(crate::cursor::decode_utf16(&units));
+    }
+    let data = &strings[offset..offset + length];
+    match std::str::from_utf8(data) {
+        Ok(s) => Some(s.to_string()),
+        Err(_) => Some(decode_cesu8(data)),
     }
 }
 fn read_int_array_safe(c: &mut Cursor, len: usize, max_position: u64) -> std::io::Result<Vec<u32>> {

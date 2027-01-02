@@ -11,6 +11,12 @@ pub fn encode_text_value(text: &Text) -> String {
         Text::Styled(s, spans) => encode_styled_string(s, spans),
     }
 }
+pub(crate) fn encode_text_value_into(text: &Text, out: &mut String) {
+    match text {
+        Text::Raw(s) => encode_raw_string_into(s, 0, out),
+        Text::Styled(s, spans) => out.push_str(&encode_styled_string(s, spans)),
+    }
+}
 pub fn encode_attribute_value(text: &Text) -> String {
     encode_attribute_value_typed(text, ATTR_TYPE_ANY)
 }
@@ -20,14 +26,27 @@ pub fn encode_attribute_value_typed(text: &Text, attr_type: u32) -> String {
         Text::Raw(s) => encode_raw_string(s, attr_type),
     }
 }
-fn units(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
+fn push_ascii(out: &mut Vec<u16>, value: &str) {
+    out.extend(value.encode_utf16());
 }
-fn units_to_string(u: &[u16]) -> String {
-    String::from_utf16_lossy(u)
+fn push_hex_escape(out: &mut String, value: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('\\');
+    out.push('u');
+    for shift in [12, 8, 4, 0] {
+        out.push(HEX[((value >> shift) & 0xF) as usize] as char);
+    }
+}
+fn push_hex_escape_u16(out: &mut Vec<u16>, value: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('\\' as u16);
+    out.push('u' as u16);
+    for shift in [12, 8, 4, 0] {
+        out.push(HEX[((value >> shift) & 0xF) as usize] as u16);
+    }
 }
 fn encode_styled_string(str_: &str, spans: &[Span]) -> String {
-    let su = units(str_);
+    let su: Vec<u16> = str_.encode_utf16().collect();
     let len = su.len();
     if len == 0 && spans.is_empty() {
         return String::new();
@@ -55,7 +74,9 @@ fn encode_styled_string(str_: &str, spans: &[Span]) -> String {
                 }
                 let prev_tag = &prev_span.tag;
                 let prev_tag_end = prev_tag.find(';').unwrap_or(prev_tag.len());
-                out.extend_from_slice(&units(&format!("</{}>", &prev_tag[..prev_tag_end])));
+                push_ascii(&mut out, "</");
+                push_ascii(&mut out, &prev_tag[..prev_tag_end]);
+                push_ascii(&mut out, ">");
             } else {
                 break;
             }
@@ -79,7 +100,7 @@ fn encode_styled_string(str_: &str, spans: &[Span]) -> String {
             continue;
         }
         out.push('<' as u16);
-        out.extend_from_slice(&units(&tag[..tag_end]));
+        push_ascii(&mut out, &tag[..tag_end]);
         if tag_end < tag.len() {
             for attr in split_tag_attrs(&tag[tag_end + 1..]) {
                 if attr.is_empty() {
@@ -91,16 +112,17 @@ fn encode_styled_string(str_: &str, spans: &[Span]) -> String {
                 };
                 let value_start = name_end + 1;
                 out.push(' ' as u16);
-                out.extend_from_slice(&units(&attr[..value_start]));
+                push_ascii(&mut out, &attr[..value_start]);
                 out.push('"' as u16);
                 if value_start < attr.len() {
-                    append_tag_attribute_value(&mut out, &units(&attr[value_start..]));
+                    let attr_units: Vec<u16> = attr[value_start..].encode_utf16().collect();
+                    append_tag_attribute_value(&mut out, &attr_units);
                 }
                 out.push('"' as u16);
             }
         }
         if offset == span_end {
-            out.extend_from_slice(&units("/>"));
+            push_ascii(&mut out, "/>");
             i += 1;
             continue;
         }
@@ -108,7 +130,7 @@ fn encode_styled_string(str_: &str, spans: &[Span]) -> String {
         stack.push(span);
         i += 1;
     }
-    units_to_string(&out)
+    String::from_utf16_lossy(&out)
 }
 fn split_tag_attrs(s: &str) -> Vec<String> {
     let mut parts = Vec::new();
@@ -140,21 +162,87 @@ fn split_tag_attrs(s: &str) -> Vec<String> {
     parts.push(s[start..].to_string());
     parts
 }
+fn append_escaped_str(out: &mut String, s: &str, attr_type: u32, styled: bool) {
+    let offset = out.len();
+    let len = s.encode_utf16().count();
+    let mut quote = false;
+    let mut prev: u32 = 0;
+    let mut prev2: u32 = 0;
+    let mut i = 0usize;
+    for ch in s.chars() {
+        let ch32 = ch as u32;
+        if ch32 == '\n' as u32 {
+            if attr_type != 0 {
+                out.push_str("\\n");
+            } else {
+                out.push(ch);
+                quote = true;
+            }
+        } else if ch32 == '\t' as u32 {
+            out.push_str("\\t");
+        } else if is_printable_u32(ch32) {
+            if ch == '\\' {
+                out.push(ch);
+                out.push(ch);
+            } else if attr_type == 0 {
+                if ch == ' ' {
+                    if prev == ' ' as u32 || (!styled && (i == 0 || i == len - 1)) {
+                        quote = true;
+                    }
+                    out.push(ch);
+                } else if ch == '\'' {
+                    quote = true;
+                    out.push(ch);
+                } else if ch == '"' {
+                    out.push('\\');
+                    out.push(ch);
+                } else if ch == '&' {
+                    out.push_str("&amp;");
+                } else if ch == '<' {
+                    out.push_str("&lt;");
+                } else if ch == '>' && prev == ']' as u32 && prev2 == ']' as u32 {
+                    out.push_str("&gt;");
+                } else {
+                    out.push(ch);
+                }
+            } else {
+                out.push(ch);
+            }
+        } else if ch32 > 0xFFFF {
+            out.push(ch);
+        } else {
+            if ch32 == 0 && i == len.saturating_sub(1) {
+                break;
+            }
+            push_hex_escape(out, ch32);
+        }
+        prev2 = prev;
+        prev = ch32;
+        i += ch.len_utf16();
+    }
+    if quote {
+        out.insert(offset, '"');
+        out.push('"');
+    }
+}
 fn encode_raw_string(s: &str, attr_type: u32) -> String {
-    let su = units(s);
-    let len = su.len();
-    if len == 0 {
-        return String::new();
+    let mut out = String::with_capacity(s.len() + 2);
+    encode_raw_string_into(s, attr_type, &mut out);
+    out
+}
+fn encode_raw_string_into(s: &str, attr_type: u32, out: &mut String) {
+    if s.is_empty() {
+        return;
     }
-    let mut out: Vec<u16> = Vec::new();
-    append_escaped_string(&mut out, &su, 0, len, attr_type, false);
-    let out_str = units_to_string(&out);
-    if !out_str.starts_with('"') && is_ambiguous_string(&out_str, attr_type) {
-        let mut res: Vec<u16> = vec!['\\' as u16];
-        res.extend_from_slice(&out);
-        return units_to_string(&res);
+    let start = out.len();
+    append_escaped_str(out, s, attr_type, false);
+    let ambiguous = {
+        let encoded = &out[start..];
+        !encoded.starts_with('"') && is_ambiguous_string(encoded, attr_type)
+    };
+    if ambiguous {
+        out.insert(start, '\\');
     }
-    out_str
 }
 fn append_escaped_string(
     out: &mut Vec<u16>,
@@ -175,13 +263,13 @@ fn append_escaped_string(
         let ch32 = ch as u32;
         if ch32 == '\n' as u32 {
             if attr_type != 0 {
-                out.extend_from_slice(&units("\\n"));
+                push_ascii(out, "\\n");
             } else {
                 out.push(ch);
                 quote = true;
             }
         } else if ch32 == '\t' as u32 {
-            out.extend_from_slice(&units("\\t"));
+            push_ascii(out, "\\t");
         } else if is_printable_u32(ch32) {
             if ch32 == '\\' as u32 {
                 out.push(ch);
@@ -199,11 +287,11 @@ fn append_escaped_string(
                     out.push('\\' as u16);
                     out.push(ch);
                 } else if ch32 == '&' as u32 {
-                    out.extend_from_slice(&units("&amp;"));
+                    push_ascii(out, "&amp;");
                 } else if ch32 == '<' as u32 {
-                    out.extend_from_slice(&units("&lt;"));
+                    push_ascii(out, "&lt;");
                 } else if ch32 == '>' as u32 && prev == ']' as u16 && prev2 == ']' as u16 {
-                    out.extend_from_slice(&units("&gt;"));
+                    push_ascii(out, "&gt;");
                 } else {
                     out.push(ch);
                 }
@@ -227,7 +315,7 @@ fn append_escaped_string(
             if ch32 == 0 && i == len - 1 {
                 break;
             }
-            out.extend_from_slice(&units(&format!("\\u{:04x}", ch32)));
+            push_hex_escape_u16(out, ch32);
         }
         prev2 = prev;
         prev = ch;
@@ -245,44 +333,22 @@ pub(crate) fn is_printable_u32(c: u32) -> bool {
         || (0xFDF0..=0xFFFD).contains(&c)
 }
 fn is_ambiguous_string(text: &str, attr_type: u32) -> bool {
-    let u = units(text);
-    let len = u.len();
-    if len == 0 {
+    let Some(first) = text.chars().next() else {
         return false;
-    }
-    let ch32 = u[0] as u32;
-    if ch32 == '@' as u32 {
-        if len == 5
-            && u[1] == 'n' as u16
-            && u[2] == 'u' as u16
-            && u[3] == 'l' as u16
-            && u[4] == 'l' as u16
-        {
+    };
+    if first == '@' {
+        if text == "@null" || text == "@empty" {
             return true;
         }
-        if len == 6
-            && u[1] == 'e' as u16
-            && u[2] == 'm' as u16
-            && u[3] == 'p' as u16
-            && u[4] == 't' as u16
-            && u[5] == 'y' as u16
-        {
-            return true;
-        }
-        for &c in u.iter().skip(1) {
-            if c == '/' as u16 {
-                return true;
-            }
-        }
-        return false;
+        return text[1..].contains('/');
     }
-    if ch32 == '?' as u32 {
-        return len > 1;
+    if first == '?' {
+        return text.len() > 1;
     }
     if attr_type == 0 {
         return false;
     }
-    if ch32 == '#' as u32 {
+    if first == '#' {
         if (attr_type & ATTR_TYPE_COLOR) != 0 {
             if parse_color(text).is_some() {
                 return true;
@@ -330,19 +396,19 @@ fn append_tag_attribute_value(out: &mut Vec<u16>, s: &[u16]) {
     for &ch in s.iter() {
         let c = ch as u32;
         if c == '\n' as u32 {
-            out.extend_from_slice(&units("&#xA;"));
+            push_ascii(out, "&#xA;");
         } else if c == '\r' as u32 {
-            out.extend_from_slice(&units("&#xD;"));
+            push_ascii(out, "&#xD;");
         } else if c == '\t' as u32 {
-            out.extend_from_slice(&units("&#x9;"));
+            push_ascii(out, "&#x9;");
         } else if c == '"' as u32 {
-            out.extend_from_slice(&units("&quot;"));
+            push_ascii(out, "&quot;");
         } else if c == '&' as u32 {
-            out.extend_from_slice(&units("&amp;"));
+            push_ascii(out, "&amp;");
         } else if c == '<' as u32 {
-            out.extend_from_slice(&units("&lt;"));
+            push_ascii(out, "&lt;");
         } else if c == '>' as u32 && prev == ']' as u16 && prev2 == ']' as u16 {
-            out.extend_from_slice(&units("&gt;"));
+            push_ascii(out, "&gt;");
         } else {
             out.push(ch);
         }
@@ -351,14 +417,14 @@ fn append_tag_attribute_value(out: &mut Vec<u16>, s: &[u16]) {
     }
 }
 pub fn normalize_format_specifiers(s: &str) -> String {
-    if s.is_empty() {
+    if !s.as_bytes().contains(&b'%') {
         return s.to_string();
     }
     let (sequential, positional) = find_format_specifiers(s);
     if sequential.is_empty() || sequential.len() + positional.len() < 2 {
         return s.to_string();
     }
-    let u = units(s);
+    let u: Vec<u16> = s.encode_utf16().collect();
     let len = u.len();
     let mut out: Vec<u16> = Vec::new();
     let mut i = 0usize;
@@ -373,17 +439,20 @@ pub fn normalize_format_specifiers(s: &str) -> String {
         let end = j + 1;
         out.extend_from_slice(&u[i..end]);
         count += 1;
-        out.extend_from_slice(&units(&count.to_string()));
+        out.extend(count.to_string().encode_utf16());
         out.push('$' as u16);
         i = end;
     }
     out.extend_from_slice(&u[i..]);
-    units_to_string(&out)
+    String::from_utf16_lossy(&out)
 }
 pub fn find_format_specifiers(s: &str) -> (Vec<usize>, Vec<usize>) {
     let mut sequential = Vec::new();
     let mut positional = Vec::new();
-    let u = units(s);
+    if !s.as_bytes().contains(&b'%') {
+        return (sequential, positional);
+    }
+    let u: Vec<u16> = s.encode_utf16().collect();
     let len = u.len();
     let mut j = 0usize;
     while j < len {

@@ -8,6 +8,7 @@ const LINE_SEP: &str = "\n";
 pub struct ResXmlSerializer {
     auto_escape: bool,
     out: String,
+    scratch: String,
     depth: usize,
     pending: bool,
     auto_namespace: usize,
@@ -22,6 +23,7 @@ impl ResXmlSerializer {
         ResXmlSerializer {
             auto_escape,
             out: String::new(),
+            scratch: String::new(),
             depth: 0,
             pending: false,
             auto_namespace: 0,
@@ -209,17 +211,19 @@ impl ResXmlSerializer {
         if !self.pending {
             self.depth -= 1;
         }
-        let (stored_ns, stored_prefix, stored_name) = self
-            .element_stack
-            .get(self.depth)
-            .cloned()
-            .unwrap_or_default();
-        let ns_match = match (namespace, &stored_ns) {
-            (None, None) => true,
-            (Some(a), Some(b)) => a == b,
-            _ => false,
+        let depth = self.depth;
+        let matches = match self.element_stack.get(depth) {
+            Some((stored_ns, _, stored_name)) => {
+                let ns_match = match (namespace, stored_ns.as_deref()) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                };
+                ns_match && stored_name == name
+            }
+            None => false,
         };
-        if !ns_match || stored_name != name {
+        if !matches {
             panic!(
                 "</{{{}}}{}> does not match start.",
                 namespace.unwrap_or("null"),
@@ -230,14 +234,16 @@ impl ResXmlSerializer {
             self.check(true);
             self.depth -= 1;
         } else {
-            self.ensure_indent(self.depth + 1);
-            if self.indent[self.depth + 1] {
+            self.ensure_indent(depth + 1);
+            if self.indent[depth + 1] {
                 self.write_indent();
             }
             self.out.push_str("</");
-            if !stored_prefix.is_empty() {
-                self.out.push_str(&stored_prefix);
-                self.out.push(':');
+            if let Some((_, stored_prefix, _)) = self.element_stack.get(depth) {
+                if !stored_prefix.is_empty() {
+                    self.out.push_str(stored_prefix);
+                    self.out.push(':');
+                }
             }
             self.out.push_str(name);
             self.out.push('>');
@@ -265,7 +271,7 @@ impl ResXmlSerializer {
         self.out.push_str(name);
         self.out.push_str("=\"");
         if self.auto_escape {
-            self.out.push_str(&write_escaped(value, true));
+            push_escaped(&mut self.out, value, true);
         } else {
             self.out.push_str(value);
         }
@@ -277,10 +283,28 @@ impl ResXmlSerializer {
         self.ensure_indent(self.depth);
         self.indent[self.depth] = false;
         if self.auto_escape {
-            self.out.push_str(&write_escaped(text, false));
+            push_escaped(&mut self.out, text, false);
         } else {
             self.out.push_str(text);
         }
+    }
+
+    pub(crate) fn text_encoded<F: FnOnce(&mut String)>(&mut self, always: bool, f: F) {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
+        f(&mut scratch);
+        if always || !scratch.is_empty() {
+            self.text(&scratch);
+        }
+        self.scratch = scratch;
+    }
+
+    pub(crate) fn text_direct<F: FnOnce(&mut String)>(&mut self, f: F) {
+        debug_assert!(!self.auto_escape);
+        self.check(false);
+        self.ensure_indent(self.depth);
+        self.indent[self.depth] = false;
+        f(&mut self.out);
     }
 
     pub fn result(&self) -> &str {
@@ -327,7 +351,7 @@ impl ResXmlSerializer {
             }
             self.out.push_str("=\"");
             if self.auto_escape {
-                self.out.push_str(&write_escaped(&uri, true));
+                push_escaped(&mut self.out, &uri, true);
             } else {
                 self.out.push_str(&uri);
             }
@@ -356,7 +380,11 @@ pub fn is_printable_char(ch: char) -> bool {
 }
 
 pub fn write_escaped(s: &str, attr: bool) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
+    push_escaped(&mut out, s, attr);
+    out
+}
+fn push_escaped(out: &mut String, s: &str, attr: bool) {
     let mut prev2 = '\0';
     let mut prev = '\0';
     for ch in s.chars() {
@@ -381,5 +409,4 @@ pub fn write_escaped(s: &str, attr: bool) -> String {
         prev2 = prev;
         prev = ch;
     }
-    out
 }
