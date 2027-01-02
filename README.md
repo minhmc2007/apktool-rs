@@ -24,3 +24,14 @@ Compare decoded output with system `apktool`:
 ```sh
 scripts/parity.sh sample.apk
 ```
+
+## Benchmark
+
+Decoding `SecSettings.apk` (120.9 MB) with the Samsung OneUI framework:
+
+| Tool | Wall time |
+|---|---:|
+| Java Apktool 3.1.0 | 28.764s |
+| Rust release | 5.983s |
+
+Rust release was 4.81x faster in wall time on this run.
